@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { BrowserQRCodeReader, type IScannerControls } from "@zxing/browser";
 import {
-  X,
+
   Flashlight,
   QrCode,
   SwitchCamera,
@@ -115,9 +115,17 @@ export function QRScanner() {
         }
 
         const selectedDevice = videoDevices[activeDeviceIndex];
-        const constraints: MediaStreamConstraints = selectedDevice?.deviceId
-          ? { video: { deviceId: { exact: selectedDevice.deviceId } }, audio: false }
-          : { video: { facingMode: { ideal: "environment" } }, audio: false };
+
+        const constraints: MediaStreamConstraints = {
+          audio: false,
+          video: {
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+            ...(activeDeviceIndex !== 0 && selectedDevice?.deviceId
+              ? { deviceId: { exact: selectedDevice.deviceId } }
+              : { facingMode: { ideal: "environment" } }),
+          },
+        };
 
         const stream = await navigator.mediaDevices.getUserMedia(constraints);
         if (cancelled) {
@@ -137,7 +145,7 @@ export function QRScanner() {
         const videoEl = videoRef.current;
         if (!videoEl) return;
         videoEl.srcObject = stream;
-        await videoEl.play().catch(() => {});
+        await videoEl.play().catch(() => { });
 
         const reader = new BrowserQRCodeReader();
         const controls = await reader.decodeFromStream(
@@ -237,13 +245,12 @@ export function QRScanner() {
             type="button"
             onClick={handleToggleTorch}
             disabled={!torchSupported}
-            className={`p-1 ${
-              !torchSupported
+            className={`p-1 ${!torchSupported
                 ? "text-white/30 cursor-not-allowed"
                 : torchOn
                   ? "text-[#F9AB00] cursor-pointer"
                   : "text-white cursor-pointer"
-            }`}
+              }`}
             aria-label="Toggle torch"
           >
             <Flashlight className="w-5 h-5" />
