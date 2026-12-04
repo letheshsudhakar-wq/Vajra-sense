@@ -326,28 +326,37 @@ def main() -> None:
 
         xall = pd.concat([xtr, xva], ignore_index=True)
         yall = np.concatenate([ytr, yva])
-        rounds = int(best_iter * (1 + len(yva) / max(len(ytr), 1)))
-        final = lgb.train({**LGB_PARAMS, "seed": args.seed}, lgb.Dataset(xall, yall), num_boost_round=max(rounds, 50))
+        rounds = max(int(best_iter * (1 + len(yva) / max(len(ytr), 1))), 50)
+        log(f"  {len(yall):,} rows, {rounds} rounds (no progress output; a few minutes)")
+        final = lgb.train({**LGB_PARAMS, "seed": args.seed}, lgb.Dataset(xall, yall), num_boost_round=rounds)
+        log("  refit done")
 
     scored = []
     for f in ev_frames:
         if not len(f):
             continue
+        key = f.window_key.iloc[0]
         x = to_x(f, feats, cats)
         raw = final.predict(x)
         cal = calibrator.predict(raw)
         tier = np.where(cal >= cutoffs["high"]["threshold"], "HIGH",
                         np.where(cal >= cutoffs["medium"]["threshold"], "MEDIUM", "LOW"))
-        reasons = top_reasons(final, x)
+        if args.prior_flag_policy == "top":
+            tier = np.where(f.prior_flagged.to_numpy() == 1, "HIGH", tier)
+        # SHAP reasons explain what pushed a score up; on a LOW score they are noise, not warnings.
+        # TreeSHAP is slow (all rows x all trees), so compute it only for the warned accounts.
+        warned = np.flatnonzero(tier != "LOW")
+        log(f"[{key}] scored {len(f):,} accounts; reasons for {len(warned):,} MEDIUM/HIGH")
+        feat_txt, reason_txt = np.full(len(f), "", dtype=object), np.full(len(f), "", dtype=object)
+        for start in range(0, len(warned), 20_000):
+            idx = warned[start:start + 20_000]
+            for i, r in zip(idx, top_reasons(final, x.iloc[idx])):
+                feat_txt[i] = "|".join(r)
+                reason_txt[i] = "|".join(REASONS.get(c, c) for c in r)
         df = pd.DataFrame({"account_id": f.account_id.values, "window_key": f.window_key.values,
                            "raw_score": raw, "score": cal, "tier": tier,
                            "prior_flagged": f.prior_flagged.values,
-                           "reason_features": ["|".join(r) for r in reasons],
-                           "reasons": ["|".join(REASONS.get(c, c) for c in r) for r in reasons]})
-        if args.prior_flag_policy == "top":
-            df.loc[df.prior_flagged == 1, "tier"] = "HIGH"
-        # SHAP reasons explain what pushed a score up; on a LOW score they are noise, not warnings.
-        df.loc[df.tier == "LOW", ["reason_features", "reasons"]] = ""
+                           "reason_features": feat_txt, "reasons": reason_txt})
         scored.append(df)
     scores = pd.concat(scored, ignore_index=True) if scored else pd.DataFrame()
     if len(scores):
