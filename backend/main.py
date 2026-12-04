@@ -509,6 +509,10 @@ class RiskScoreRequest(BaseModel):
         description="Optional pre-computed OPRF token to look up cross-bank taint.",
     )
     is_new_payee: bool = Field(default=False, description="Whether payee is unseen by payer.")
+    context: Optional[dict[str, Any]] = Field(
+        default=None,
+        description="Optional payer context (first_time_payee, source, active_call, name_matches_listing).",
+    )
 
     @model_validator(mode="after")
     def validate_target_present(self) -> "RiskScoreRequest":
@@ -531,6 +535,7 @@ class RiskScoreResponse(BaseModel):
     cooling_off_seconds: int
     safe_amount_cap: Optional[float] = None
     intervention_mode: Literal["ALLOW", "COOLING_OFF_5S", "COOLING_OFF_60S_CAP"] = "ALLOW"
+    notify_trusted_contact: bool = False
     latency_ms: float
     reason_codes: list[str]
     graph_context: RiskGraphContext
@@ -655,6 +660,57 @@ class BranchAuditResponse(BaseModel):
     count: int
     chain_valid: bool
     entries: list[BranchAuditEntry]
+
+
+class TokenPublishRequest(BaseModel):
+    payee: str = Field(..., min_length=1, description="Payee VPA or 128-char hex PPRT.")
+    bank_id: str = Field(..., min_length=1, description="Originating bank identifier (e.g., ICICI).")
+    risk_band: str = Field(..., min_length=1, description="Risk band: high, medium, or low.")
+    account_age_bucket: Optional[str] = Field(default=None, description="Account age bucket (e.g., <30d).")
+    inflow_bucket: Optional[str] = Field(default=None, description="15m inflow bucket.")
+    distinct_payers_bucket: Optional[str] = Field(default=None, description="Distinct payers bucket.")
+    dormancy_flag: bool = Field(default=False)
+    fanout_flag: bool = Field(default=False)
+
+
+class TokenPublishResponse(BaseModel):
+    status: str = "published"
+    pprt: str
+    bank_id: str
+    risk_band: str
+    taint_score: float
+
+
+class VictimReportRequest(BaseModel):
+    payee: str = Field(..., min_length=1, description="Reported payee VPA or 128-char hex PPRT.")
+    reporter_bank: str = Field(..., min_length=1, description="Reporting bank identifier (e.g., SBI).")
+    scam_type: str = Field(..., min_length=1, description="Scam typology (e.g., APP_QR_DEPOSIT).")
+    notes: Optional[str] = Field(default=None, description="Optional incident notes.")
+
+
+class VictimReportResponse(BaseModel):
+    status: str = "reported"
+    pprt: str
+    taint_score: float = 1.0
+    trust_shield: float = 0.0
+    reporter_bank: str
+    scam_type: str
+    propagated_nodes: list[TaintedNodeUpdate]
+
+
+class OnboardingScreenRequest(BaseModel):
+    applicant_id: str = Field(..., min_length=1)
+    mobile_hash: str = Field(..., min_length=1)
+    device_id: str = Field(..., min_length=1)
+    target_vpa: str = Field(..., min_length=1)
+    bank_id: str = Field(..., min_length=1)
+    accounts_opened_30d: int = Field(default=1, ge=0)
+
+
+class OnboardingScreenResponse(BaseModel):
+    decision: Literal["BLOCK_ACCOUNT_OPENING", "ALLOW_WITH_PROBATION", "ALLOW"]
+    reason_codes: list[str]
+    pprt: str
 
 
 # ---------------------------------------------------------------------------
@@ -857,6 +913,7 @@ async def _get_node_state(r: aioredis.Redis, node_id: str) -> dict[str, Any]:
         "mulehunter_flag": data.get("mulehunter_flag") == "1",
         "device_account_count": int(data.get("device_account_count", 1)),
         "baseline_avg_amount": float(data["baseline_avg_amount"]) if "baseline_avg_amount" in data else None,
+        "probationary": data.get("probationary") == "1",
         "last_seen": data.get("last_seen"),
     }
 
@@ -1218,6 +1275,12 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
             ml_raw_prob = None
             ml_risk = 0.0
 
+    ctx = payload.context or {}
+    ctx_first_time_payee = bool(ctx.get("first_time_payee", False))
+    ctx_source = str(ctx.get("source", "")).strip().lower()
+    ctx_active_call = bool(ctx.get("active_call", False))
+    ctx_name_matches_listing = ctx.get("name_matches_listing", True)
+
     reason_codes: list[str] = []
     reasons: list[str] = []
 
@@ -1230,6 +1293,10 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
             reason_codes.append("LOW_VELOCITY_ESTABLISHED_COUNTERPARTY")
             reasons.append("No flagged taint proximity detected")
     else:
+        if target_state["probationary"] or token_state["probationary"]:
+            reason_codes.append("PROBATIONARY_NEW_ACCOUNT")
+            reasons.append("Newly opened account under DPIP probationary monitoring")
+
         if taint_score > 0:
             hop_note = f" (hop {hops_to_flagged})" if hops_to_flagged is not None else ""
             reasons.append(f"Payee graph taint score is {taint_score:.2f}{hop_note}")
@@ -1287,6 +1354,20 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
             reason_codes.append("MULEHUNTER_INTRA_BANK_ALERT")
             reasons.append("Flagged by RBIH MuleHunter.ai intra-bank intelligence")
 
+        context_risk = 0.0
+        if ctx_active_call:
+            context_risk += 0.12
+            reason_codes.append("ACTIVE_VOICE_CALL_DETECTED")
+            reasons.append("Active voice call detected during payment")
+        if ctx_name_matches_listing is False:
+            context_risk += 0.08
+            reason_codes.append("PAYEE_NAME_LISTING_MISMATCH")
+            reasons.append("Payee name does not match QR/listing")
+        if ctx_first_time_payee and ctx_source == "qr":
+            context_risk += 0.05
+            reason_codes.append("FIRST_TIME_QR_PAYEE")
+            reasons.append("First-time payment initiated via QR code")
+
         heuristic_score = min(
             1.0,
             max(
@@ -1301,11 +1382,14 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
             ),
         )
         blended_score = max(ml_risk, taint_score)
-        combined = round(min(1.0, max(blended_score, heuristic_score)), 4)
+        base_score = min(1.0, max(blended_score, heuristic_score))
+        combined = round(min(1.0, base_score + context_risk), 4)
 
         if ml_risk > 0.0:
             reason_codes.append("LGBM_BEHAVIOURAL_RISK_SCORE")
             reasons.append(f"LightGBM behavioural classifier risk signal ({ml_risk:.2f})")
+
+    notify_trusted_contact = bool(combined >= 0.88 or (ctx_active_call and combined >= 0.75))
 
     if combined >= 0.75:
         risk_tier: Literal["LOW", "MEDIUM", "HIGH", "UNKNOWN"] = "HIGH"
@@ -1371,6 +1455,7 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
             "cooling_off_seconds": cooling_off_seconds,
             "safe_amount_cap": safe_amount_cap,
             "intervention_mode": intervention_mode,
+            "notify_trusted_contact": notify_trusted_contact,
             "taint_score": round(taint_score, 6),
         },
         redis_client=r,
@@ -1383,6 +1468,7 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
         cooling_off_seconds=cooling_off_seconds,
         safe_amount_cap=safe_amount_cap,
         intervention_mode=intervention_mode,
+        notify_trusted_contact=notify_trusted_contact,
         latency_ms=latency_ms,
         reason_codes=reason_codes,
         graph_context=graph_context,
@@ -1394,6 +1480,196 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
         hop_distance=hops_to_flagged,
         graph_metrics=graph_metrics,
         reasons=reasons,
+    )
+
+
+@app.post("/v1/tokens/publish", response_model=TokenPublishResponse)
+async def tokens_publish(payload: TokenPublishRequest) -> TokenPublishResponse:
+    r = _require_redis()
+    _, pprt = _resolve_target_pprt(payload.payee)
+    band = payload.risk_band.strip().lower()
+    if band == "high":
+        taint_floor = 0.75
+    elif band == "medium":
+        taint_floor = 0.45
+    else:
+        taint_floor = 0.0
+
+    prev_raw = await r.hget(_node_key(pprt), "taint")
+    prev_taint = float(prev_raw) if prev_raw is not None else 0.0
+    new_taint = round(max(prev_taint, taint_floor), 6)
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    mapping: dict[str, str] = {
+        "bank_id": payload.bank_id.strip().upper(),
+        "risk_band": band,
+        "dormancy_flag": "1" if payload.dormancy_flag else "0",
+        "fanout_flag": "1" if payload.fanout_flag else "0",
+        "taint": f"{new_taint:.6f}",
+        "taint_score": f"{new_taint:.6f}",
+        "last_seen": now_iso,
+    }
+    if payload.account_age_bucket is not None:
+        mapping["account_age_bucket"] = payload.account_age_bucket
+    if payload.inflow_bucket is not None:
+        mapping["inflow_bucket"] = payload.inflow_bucket
+    if payload.distinct_payers_bucket is not None:
+        mapping["distinct_payers_bucket"] = payload.distinct_payers_bucket
+    if new_taint > 0.0:
+        mapping["last_tainted_at"] = now_iso
+
+    await r.hset(_node_key(pprt), mapping=mapping)
+
+    await broadcaster.publish(
+        "TOKEN_PUBLISHED",
+        {
+            "pprt": pprt,
+            "bank_id": mapping["bank_id"],
+            "risk_band": band,
+            "taint_score": new_taint,
+            "account_age_bucket": payload.account_age_bucket,
+            "inflow_bucket": payload.inflow_bucket,
+            "distinct_payers_bucket": payload.distinct_payers_bucket,
+            "dormancy_flag": payload.dormancy_flag,
+            "fanout_flag": payload.fanout_flag,
+        },
+        redis_client=r,
+    )
+
+    return TokenPublishResponse(
+        status="published",
+        pprt=pprt,
+        bank_id=mapping["bank_id"],
+        risk_band=band,
+        taint_score=new_taint,
+    )
+
+
+@app.post("/v1/report", response_model=VictimReportResponse)
+async def victim_report(payload: VictimReportRequest) -> VictimReportResponse:
+    r = _require_redis()
+    raw_target, pprt = _resolve_target_pprt(payload.payee)
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    report_fields = {
+        "taint": "1.000000",
+        "taint_score": "1.000000",
+        "trust_shield": "0.000000",
+        "hop_distance": "0",
+        "hops_to_flagged": "0",
+        "reported_by_bank": payload.reporter_bank.strip().upper(),
+        "scam_type": payload.scam_type.strip(),
+        "last_reported_at": now_iso,
+        "last_tainted_at": now_iso,
+    }
+    if payload.notes:
+        report_fields["report_notes"] = payload.notes.strip()
+
+    await r.hset(_node_key(pprt), mapping=report_fields)
+
+    seeds: list[tuple[str, float, int]] = []
+    for target in ({pprt, raw_target} if raw_target != pprt else {pprt}):
+        neighbors = await r.smembers(_out_edges_key(target))
+        for nxt in neighbors:
+            seeds.append((nxt, round(1.0 * TAINT_DECAY, 6), 1))
+
+    propagated_nodes = await _propagate_taint_bfs(r, seeds, max_hops=MAX_TAINT_HOPS)
+
+    await broadcaster.publish(
+        "SCAM_REPORTED",
+        {
+            "pprt": pprt,
+            "reporter_bank": report_fields["reported_by_bank"],
+            "scam_type": report_fields["scam_type"],
+            "taint_score": 1.0,
+            "trust_shield": 0.0,
+            "propagated_nodes": [u.model_dump() for u in propagated_nodes],
+        },
+        redis_client=r,
+    )
+
+    return VictimReportResponse(
+        status="reported",
+        pprt=pprt,
+        taint_score=1.0,
+        trust_shield=0.0,
+        reporter_bank=report_fields["reported_by_bank"],
+        scam_type=report_fields["scam_type"],
+        propagated_nodes=propagated_nodes,
+    )
+
+
+@app.post("/v1/onboarding/screen", response_model=OnboardingScreenResponse)
+async def onboarding_screen(payload: OnboardingScreenRequest) -> OnboardingScreenResponse:
+    r = _require_redis()
+    _, pprt = _resolve_target_pprt(payload.target_vpa)
+    mobile_pprt = _derive_oprf_token(payload.mobile_hash)
+    device_pprt = _derive_oprf_token(payload.device_id)
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    device_accounts_key = f"vajra:device:{device_pprt}:accounts"
+    await r.sadd(device_accounts_key, pprt)
+    tracked_device_accounts = int(await r.scard(device_accounts_key) or 1)
+
+    vpa_state = await _get_node_state(r, pprt)
+    mobile_state = await _get_node_state(r, mobile_pprt)
+    device_state = await _get_node_state(r, device_pprt)
+
+    max_taint = max(vpa_state["taint"], mobile_state["taint"], device_state["taint"])
+    device_account_count = max(
+        tracked_device_accounts,
+        vpa_state["device_account_count"],
+        mobile_state["device_account_count"],
+        device_state["device_account_count"],
+    )
+
+    reason_codes: list[str] = []
+    if max_taint >= 0.85:
+        reason_codes.append("PRIOR_CONFIRMED_FRAUD_REPORT")
+    if device_account_count >= 3:
+        reason_codes.append("SHARED_DEVICE_REUSE")
+    if payload.accounts_opened_30d >= 3:
+        reason_codes.append("RAPID_CROSS_BANK_ACCOUNT_OPENING")
+
+    if max_taint >= 0.85 or (device_account_count >= 3 and payload.accounts_opened_30d >= 3):
+        decision: Literal["BLOCK_ACCOUNT_OPENING", "ALLOW_WITH_PROBATION", "ALLOW"] = "BLOCK_ACCOUNT_OPENING"
+    elif device_account_count >= 3 or payload.accounts_opened_30d >= 3 or max_taint >= 0.40:
+        decision = "ALLOW_WITH_PROBATION"
+        reason_codes.append("PROBATIONARY_NEW_ACCOUNT")
+        await r.hset(
+            _node_key(pprt),
+            mapping={
+                "taint": "0.650000",
+                "taint_score": "0.650000",
+                "trust_shield": "0.000000",
+                "probationary": "1",
+                "bank_id": payload.bank_id.strip().upper(),
+                "device_account_count": str(device_account_count),
+                "accounts_opened_30d": str(payload.accounts_opened_30d),
+                "last_seen": now_iso,
+                "last_tainted_at": now_iso,
+            },
+        )
+    else:
+        decision = "ALLOW"
+
+    await broadcaster.publish(
+        "ONBOARDING_SCREENED",
+        {
+            "pprt": pprt,
+            "bank_id": payload.bank_id.strip().upper(),
+            "decision": decision,
+            "reason_codes": reason_codes,
+            "device_account_count": device_account_count,
+            "accounts_opened_30d": payload.accounts_opened_30d,
+        },
+        redis_client=r,
+    )
+
+    return OnboardingScreenResponse(
+        decision=decision,
+        reason_codes=reason_codes,
+        pprt=pprt,
     )
 
 

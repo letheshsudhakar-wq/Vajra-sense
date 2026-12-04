@@ -110,8 +110,11 @@ npm run dev
 | :--- | :--- | :--- |
 | `/health` | `GET` | Service & Upstash Redis health check (`{"status":"ok","redis":true}`) |
 | `/v1/oprf/evaluate` | `POST` | Blind `ristretto255` OPRF evaluation (`blinded_element`, returns `evaluated_element` + `eval_ms`) |
-| `/v1/risk/score` | `POST` | Pre-PIN PPRT risk scoring (LightGBM + graph taint + Z-score + Trust Shield + graduated caps) |
+| `/v1/risk/score` | `POST` | Pre-PIN PPRT risk scoring (LightGBM + graph taint + Z-score + Trust Shield + payer `context` + `notify_trusted_contact`) |
 | `/v1/tx/ingest` | `POST` | Transaction ingestion with `0.75x` hop taint propagation + MuleHunter/device signals |
+| `/v1/tokens/publish` | `POST` | Bank token ingestion (`risk_band`, bucket flags, taint floor + `TOKEN_PUBLISHED` SSE) |
+| `/v1/report` | `POST` | Victim report ring-graph feedback loop (`taint=1.0`, `0.75x` neighbor propagation + `SCAM_REPORTED` SSE) |
+| `/v1/onboarding/screen` | `POST` | DPIP smart registry account-opening screen (`BLOCK_ACCOUNT_OPENING` / `ALLOW_WITH_PROBATION` / `ALLOW` + `ONBOARDING_SCREENED` SSE) |
 | `/v1/graph` | `GET` | Snapshot of all `vajra:node:*` hashes and recent edges for `/dashboard` hydration |
 | `/v1/stream/events` | `GET` | Real-time SSE stream (`data: <json>` compatible with `EventSource.onmessage`) |
 | `/v1/branch/revoke` | `POST` | DPIP branch revocation (`taint=0`, `trust_shield=0.95`, SHA-256 hash-chained audit + SSE) |
@@ -119,21 +122,31 @@ npm run dev
 | `/v1/demo/reset` | `POST` | Clears `vajra:*` Redis state and re-seeds the 5 demo personas |
 
 ```bash
-# 1. Health check
+# 1. Health check & reset 5 demo personas
 curl -s http://localhost:8000/health
-
-# 2. Reset & seed 5 demo personas
 curl -s -X POST http://localhost:8000/v1/demo/reset
 
-# 3. Run 1-click end-to-end demo replay
-python backend/replay_demo.py --local
+# 2. Publish bank risk token
+curl -s -X POST http://localhost:8000/v1/tokens/publish \
+  -H "Content-Type: application/json" \
+  -d '{"payee":"suspect.icici@upi","bank_id":"ICICI","risk_band":"high","account_age_bucket":"<30d","inflow_bucket":"high","distinct_payers_bucket":"high","dormancy_flag":true,"fanout_flag":true}'
 
-# 4. Score sleeper mule risk
+# 3. Score risk with optional payer call/QR context (triggers notify_trusted_contact)
 curl -s -X POST http://localhost:8000/v1/risk/score \
   -H "Content-Type: application/json" \
-  -d '{"payee":"sleeper.mule@upi","amount":7500}'
+  -d '{"payee":"sleeper.mule@upi","amount":7500,"context":{"first_time_payee":true,"source":"qr","active_call":true,"name_matches_listing":false}}'
 
-# 5. Branch revocation + audit log check
+# 4. Submit victim scam report (sets taint=1.0 & propagates 0.75x to neighbors)
+curl -s -X POST http://localhost:8000/v1/report \
+  -H "Content-Type: application/json" \
+  -d '{"payee":"mule.alpha@upi","reporter_bank":"SBI","scam_type":"APP_QR_DEPOSIT","notes":"Victim reported fake QR deposit"}'
+
+# 5. DPIP account-opening screen (probation or block)
+curl -s -X POST http://localhost:8000/v1/onboarding/screen \
+  -H "Content-Type: application/json" \
+  -d '{"applicant_id":"app-101","mobile_hash":"mob_hash_1","device_id":"dev_shared_1","target_vpa":"new.mule@upi","bank_id":"HDFC","accounts_opened_30d":3}'
+
+# 6. Branch revocation + audit log check
 curl -s -X POST http://localhost:8000/v1/branch/revoke \
   -H "Content-Type: application/json" \
   -d '{"payee":"sleeper.mule@upi","emp_id":"BM-4091","emp_name":"Anita Deshmukh","branch_ifsc":"SBIN0004091","evidence_note":"KYC verified"}'
