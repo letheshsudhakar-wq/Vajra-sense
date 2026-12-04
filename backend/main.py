@@ -51,6 +51,11 @@ DEFAULT_FEATURE_COLS = [
 REDIS_URL = os.getenv("REDIS_URL", "")
 OPRF_SECRET_KEY_RAW = os.getenv("OPRF_SECRET_KEY", "")
 
+# Risk added for a payee with no transaction history in the exchange. A rule, not a model
+# output: it keeps an unknown payee out of the "proven safe" band without inventing data.
+# 0.20 alone stays LOW; with a high amount or risky payer context it reaches MEDIUM.
+UNSEEN_PAYEE_BASELINE = 0.20
+
 TAINT_DECAY = 0.75
 TAINT_EPSILON = 0.01
 MAX_TAINT_HOPS = 6
@@ -809,52 +814,6 @@ def _mask_ifsc(ifsc: str) -> str:
     return f"{cleaned[:4]}****{cleaned[-4:]}" if len(cleaned) >= 8 else cleaned
 
 
-def _derive_pprt_telemetry(pprt: str, raw_target: str, amount: float) -> dict[str, Any]:
-    """
-    Derive deterministic, reproducible pseudo-bank telemetry from a 128-char hex PPRT
-    so unseen accounts are scored natively by LightGBM rather than a flat constant.
-    """
-    is_hex_pprt = len(pprt) == 128 and all(c in "0123456789abcdefABCDEF" for c in pprt)
-    raw = bytes.fromhex(pprt) if is_hex_pprt else hashlib.sha512(pprt.encode("utf-8")).digest()
-
-    tenure_days = float(12 + (int.from_bytes(raw[0:2], "big") % 1189))
-    baseline_avg_amount = float(300 + (int.from_bytes(raw[2:4], "big") % 4700))
-    counterparty_diversity = float(2 + (raw[4] % 48))
-    passthrough_ratio = round(0.18 + (raw[5] / 255.0) * 0.80, 4)
-    tx_velocity_per_hour = round(1.5 + (raw[6] / 255.0) * 38.5, 2)
-
-    inflow_selector = raw[7]
-    if inflow_selector >= 180:
-        inflow_bucket = "high"
-        inflow_15m = float(20000 + (int.from_bytes(raw[11:13], "big") % 25000))
-    elif inflow_selector >= 90:
-        inflow_bucket = "medium"
-        inflow_15m = float(4000 + (int.from_bytes(raw[11:13], "big") % 14000))
-    else:
-        inflow_bucket = "low"
-        inflow_15m = float(400 + (int.from_bytes(raw[11:13], "big") % 2600))
-
-    synthetic_tx_count = 4 + (raw[8] % 220)
-    round_amount_ratio = 1.0 if (amount > 0 and amount % 500 == 0) else round((raw[9] / 255.0) * 0.7, 4)
-    night_tx_ratio = round((raw[10] / 255.0) * 0.6, 4)
-    bank_id, branch_ifsc = _resolve_home_bank(pprt, raw_identifier=raw_target)
-
-    return {
-        "tenure_days": tenure_days,
-        "baseline_avg_amount": baseline_avg_amount,
-        "counterparty_diversity": counterparty_diversity,
-        "passthrough_ratio": passthrough_ratio,
-        "tx_velocity_per_hour": tx_velocity_per_hour,
-        "inflow_bucket": inflow_bucket,
-        "inflow_15m": inflow_15m,
-        "total_tx_count": float(synthetic_tx_count),
-        "round_amount_ratio": round_amount_ratio,
-        "night_tx_ratio": night_tx_ratio,
-        "bank_id": bank_id,
-        "branch_ifsc": branch_ifsc,
-    }
-
-
 # ---------------------------------------------------------------------------
 # Demo Persona Seed Definitions (shared with backend/seed_demo.py)
 # ---------------------------------------------------------------------------
@@ -1378,30 +1337,23 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
     inflow_15m = max(target_state["inflow_15m"], token_state["inflow_15m"])
     outflow_15m = max(target_state["outflow_15m"], token_state["outflow_15m"])
     tx_count = max(target_state["tx_count"], token_state["tx_count"])
+    # A payee with no transactions in the exchange has no behaviour to score. We do not invent
+    # features for it: the ML model is skipped and the score comes only from what is actually
+    # known (bank token / taint if any, amount, payer context) plus an explicit, labelled
+    # no-history baseline (UNSEEN_PAYEE_BASELINE).
     is_unseen_payee = tx_count == 0 and trust_shield < 0.8
-    pprt_telemetry = _derive_pprt_telemetry(dst_pprt, raw_target, payload.amount) if is_unseen_payee else None
 
-    if is_unseen_payee and pprt_telemetry is not None:
-        passthrough_ratio_15m = float(pprt_telemetry["passthrough_ratio"])
-        effective_inflow_15m = float(pprt_telemetry["inflow_15m"])
-        inflow_bucket = str(pprt_telemetry["inflow_bucket"])
-    else:
-        passthrough_ratio_15m = round(outflow_15m / inflow_15m, 4) if inflow_15m > 0 else 0.0
-        effective_inflow_15m = inflow_15m
-        inflow_bucket = "high" if inflow_15m >= 20000 else ("medium" if inflow_15m >= 4000 else "low")
+    passthrough_ratio_15m = round(outflow_15m / inflow_15m, 4) if inflow_15m > 0 else 0.0
+    effective_inflow_15m = inflow_15m
 
-    # Assemble 11-feature vector from Redis node state (or deterministic PPRT telemetry for unseen payees)
+    # Assemble the 11-feature vector from Redis node state (only used when the payee has history)
     if primary_state["tx_velocity_per_hour"] is not None:
         tx_velocity_per_hour = primary_state["tx_velocity_per_hour"]
-    elif pprt_telemetry is not None:
-        tx_velocity_per_hour = float(pprt_telemetry["tx_velocity_per_hour"])
     else:
         tx_velocity_per_hour = float(tx_count) * 4.0 if inflow_15m > 0 else float(tx_count)
 
     if primary_state["round_amount_ratio"] is not None:
         round_amount_ratio = primary_state["round_amount_ratio"]
-    elif pprt_telemetry is not None:
-        round_amount_ratio = float(pprt_telemetry["round_amount_ratio"])
     elif payload.amount > 0 and payload.amount % 500 == 0:
         round_amount_ratio = 1.0
     elif payload.amount > 0 and payload.amount % 100 == 0:
@@ -1411,8 +1363,6 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
 
     if primary_state["night_tx_ratio"] is not None:
         night_tx_ratio = primary_state["night_tx_ratio"]
-    elif pprt_telemetry is not None:
-        night_tx_ratio = float(pprt_telemetry["night_tx_ratio"])
     else:
         dt = (
             datetime.fromtimestamp(payload.ts, tz=timezone.utc)
@@ -1426,16 +1376,13 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
     counterparty_diversity = (
         primary_state["counterparty_diversity"]
         if primary_state["counterparty_diversity"] is not None
-        else (float(pprt_telemetry["counterparty_diversity"]) if pprt_telemetry is not None else float(in_degree + out_degree))
+        else float(in_degree + out_degree)
     )
+    tenure_known = primary_state["tenure_days"] is not None
     tenure_days = (
         primary_state["tenure_days"]
-        if primary_state["tenure_days"] is not None
-        else (
-            365.0
-            if trust_shield >= 0.8
-            else (float(pprt_telemetry["tenure_days"]) if pprt_telemetry is not None else (7.0 if taint_score > 0 else 180.0))
-        )
+        if tenure_known
+        else (365.0 if trust_shield >= 0.8 else (7.0 if taint_score > 0 else 180.0))
     )
     is_merchant_acct = (
         primary_state["is_merchant_acct"]
@@ -1445,15 +1392,13 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
     avg_tx_amount = (
         inflow_15m / max(tx_count, 1)
         if inflow_15m > 0 and tx_count > 0
-        else (float(pprt_telemetry["baseline_avg_amount"]) if pprt_telemetry is not None else float(payload.amount))
+        else float(payload.amount)
     )
-    ml_total_tx_count = float(pprt_telemetry["total_tx_count"]) if pprt_telemetry is not None else float(tx_count)
+    ml_total_tx_count = float(tx_count)
     mulehunter_flag = target_state["mulehunter_flag"] or token_state["mulehunter_flag"]
     device_account_count = max(target_state["device_account_count"], token_state["device_account_count"])
     if primary_state["baseline_avg_amount"] is not None:
         baseline_avg_amount = primary_state["baseline_avg_amount"]
-    elif pprt_telemetry is not None:
-        baseline_avg_amount = float(pprt_telemetry["baseline_avg_amount"])
     elif inflow_15m > 0 and tx_count > 0:
         baseline_avg_amount = inflow_15m / max(tx_count, 1)
     else:
@@ -1476,32 +1421,19 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
 
     ml_raw_prob: Optional[float] = None
     ml_risk = 0.0
-    if ml_model_bundle is not None:
+    ml_applied = False
+    # Only score with the model when the payee has real history; never on invented inputs.
+    if ml_model_bundle is not None and not is_unseen_payee:
         try:
             feature_cols = ml_model_bundle["feature_cols"]
             high_threshold = float(ml_model_bundle["high_threshold"])
             vec = np.array([[feature_map.get(col, 0.0) for col in feature_cols]], dtype=float)
             model_obj = ml_model_bundle["model"]
             ml_raw_prob = float(model_obj.predict_proba(vec)[:, 1][0])
-            cal_norm = min(1.0, ml_raw_prob / max(high_threshold, 0.05) * 0.75) if ml_raw_prob > 0 else 0.0
-
-            # Read raw ensemble probabilities from calibrated LightGBM estimators so unseen PPRT
-            # profiles differentiate smoothly even where isotonic calibration floors small values to 0.
-            raw_ensemble_prob = 0.0
-            if hasattr(model_obj, "calibrated_classifiers_") and model_obj.calibrated_classifiers_:
-                raw_ensemble_prob = float(
-                    np.mean(
-                        [
-                            cc.estimator.predict_proba(vec)[:, 1][0]
-                            for cc in model_obj.calibrated_classifiers_
-                        ]
-                    )
-                )
-            if is_unseen_payee:
-                raw_norm = 0.06 + 0.85 * (raw_ensemble_prob / (raw_ensemble_prob + 0.10))
-                ml_risk = round(min(0.96, max(cal_norm, raw_norm)), 4)
-            else:
-                ml_risk = round(cal_norm, 4)
+            # TODO(retrain): replace this rescaling with the calibrated probability and
+            # cut-offs chosen on out-of-time validation (see ml/explore/README.md).
+            ml_risk = round(min(1.0, ml_raw_prob / max(high_threshold, 0.05) * 0.75), 4) if ml_raw_prob > 0 else 0.0
+            ml_applied = True
         except Exception as exc:
             logger.warning("ML inference failed (%s); falling back to heuristic scoring.", exc)
             ml_raw_prob = None
@@ -1543,7 +1475,7 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
 
         velocity_risk = 0.0
         if passthrough_ratio_15m >= 0.7 and (in_degree >= 5 or effective_inflow_15m >= 15000):
-            velocity_risk = 0.35 if in_degree >= 5 else (0.12 if is_unseen_payee else 0.20)
+            velocity_risk = 0.35 if in_degree >= 5 else 0.20
             reason_codes.append("HIGH_PASSTHROUGH_VELOCITY_15M")
             reasons.append(f"High 15m pass-through ratio ({passthrough_ratio_15m:.2f})")
         elif in_degree >= 3:
@@ -1600,11 +1532,21 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
             reason_codes.append("FIRST_TIME_QR_PAYEE")
             reasons.append("First-time payment initiated via QR code")
 
+        # Explicit, labelled baseline for a payee with no history: "unknown" is not "proven safe".
+        unseen_baseline = UNSEEN_PAYEE_BASELINE if is_unseen_payee else 0.0
+        if is_unseen_payee:
+            reason_codes.append("NEW_UNVERIFIED_PAYEE")
+            reasons.append(
+                "No transaction history for this payee in the exchange yet; "
+                "score uses only the amount, payer context and any bank token"
+            )
+
         heuristic_score = min(
             1.0,
             max(
                 taint_score,
                 0.70 * taint_score
+                + unseen_baseline
                 + velocity_risk
                 + amount_risk
                 + new_payee_risk
@@ -1614,11 +1556,6 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
             ),
         )
         blended_score = max(ml_risk, taint_score)
-        if is_unseen_payee:
-            reason_codes.append("NEW_UNVERIFIED_PAYEE")
-            reasons.append(
-                f"First-time recipient profiled via LightGBM ({inflow_bucket} inflow, tenure {int(tenure_days)}d)"
-            )
 
         base_score = min(1.0, max(blended_score, heuristic_score))
         combined = round(min(1.0, base_score + context_risk), 4)
@@ -1673,6 +1610,9 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
         "passthrough_ratio": passthrough_ratio_15m,
         "trust_shield": round(trust_shield, 6),
         "ml_model_loaded": ml_model_bundle is not None,
+        "ml_applied": ml_applied,
+        "payee_history": "none" if is_unseen_payee else "present",
+        "tenure_known": tenure_known,
         "ml_raw_prob": round(ml_raw_prob, 6) if ml_raw_prob is not None else None,
         "ml_risk": ml_risk,
         "z_spike_ratio": z_spike_ratio,
