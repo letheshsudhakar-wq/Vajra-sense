@@ -1,7 +1,11 @@
 import Link from "next/link";
 import { ShieldCheck, Smartphone, Activity, ArrowRight, Lock } from "lucide-react";
+import { getApiMode } from "@/lib/api";
 
 export default function LandingPage() {
+  const apiMode = getApiMode();
+  const modeLabel = apiMode === "live" ? "Live Mode" : "Mock Mode";
+
   return (
     <main className="min-h-screen bg-[#F5F7FB] text-[#202124] flex flex-col justify-between px-6 py-10">
       <div className="max-w-5xl w-full mx-auto">
@@ -15,13 +19,13 @@ export default function LandingPage() {
                 VajraSense
               </h1>
               <p className="text-xs text-[#5F6368]">
-                Phase 1 Foundation • Simulation Prototype
+                Pre-PIN UPI Fraud Intelligence
               </p>
             </div>
           </div>
           <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-[#D3E3FD] text-[#0B57D0]">
             <Lock className="w-3.5 h-3.5" />
-            Zero-PII OPRF Architecture
+            Pseudonymous risk processing
           </span>
         </header>
 
@@ -31,7 +35,7 @@ export default function LandingPage() {
           </h2>
           <p className="text-base text-[#5F6368] max-w-2xl leading-relaxed">
             Explore the dual-view prototype: a familiar Indian UPI payment simulation on mobile
-            paired with the real-time zero-PII Fraud Intelligence Command Centre.
+            paired with the real-time Fraud Intelligence Command Centre.
           </p>
         </section>
 
@@ -68,29 +72,29 @@ export default function LandingPage() {
 
           <Link
             href="/dashboard"
-            className="group bg-[#080D18] border border-[#1E293B] rounded-2xl p-6 hover:border-[#00D4AA] transition-colors flex flex-col justify-between text-white"
+            className="group bg-[#09090B] border border-[#27272A] rounded-2xl p-6 hover:bg-[#18181B] transition-colors flex flex-col justify-between text-white"
           >
             <div>
-              <div className="w-12 h-12 rounded-2xl bg-[#111C2E] text-[#00D4AA] border border-[#1E293B] flex items-center justify-center mb-4">
+              <div className="w-12 h-12 rounded-2xl bg-[#18181B] text-white border border-[#27272A] flex items-center justify-center mb-4">
                 <Activity className="w-6 h-6" />
               </div>
               <div className="flex items-center justify-between mb-2">
-                <span className="text-xs font-medium uppercase tracking-wider text-[#00D4AA]">
+                <span className="text-xs font-medium uppercase tracking-wider text-[#D4D4D8]">
                   View B • /dashboard
                 </span>
-                <span className="text-xs px-2.5 py-0.5 rounded-full bg-[#111C2E] text-slate-300 border border-[#1E293B]">
-                  Phase 1 Mock Mode
+                <span className="text-xs px-2.5 py-0.5 rounded-full bg-[#18181B] text-[#D4D4D8] border border-[#27272A]">
+                  {modeLabel}
                 </span>
               </div>
               <h3 className="text-xl font-medium text-white mb-2">
                 Fraud Intelligence Command Centre
               </h3>
-              <p className="text-sm text-slate-400 leading-relaxed mb-6">
-                Dark-mode risk operations console featuring pseudonymous U → A → B → C
-                mule network visualization, zero-PII audit terminal, AI explainability, and demo controls.
+              <p className="text-sm text-[#A1A1AA] leading-relaxed mb-6">
+                Dark-mode risk operations console featuring Real-time transaction network
+                visualization, pseudonymous risk processing, AI explainability, and demo controls.
               </p>
             </div>
-            <div className="inline-flex items-center gap-2 text-sm font-medium text-[#00D4AA] group-hover:gap-3 transition-all">
+            <div className="inline-flex items-center gap-2 text-sm font-medium text-white group-hover:gap-3 transition-all">
               Open Command Centre
               <ArrowRight className="w-4 h-4" />
             </div>
@@ -105,7 +109,7 @@ export default function LandingPage() {
             Payment simulation only — does not collect real banking credentials or initiate real financial transactions.
           </span>
         </div>
-        <span>VajraSense • Phase 1</span>
+        <span>VajraSense</span>
       </footer>
     </main>
   );
