@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { ShieldCheck, Smartphone, Activity, ArrowRight, Lock } from "lucide-react";
 import { getApiMode } from "@/lib/api";
+import { InstallButton } from "@/components/pwa/InstallButton";
 
 export default function LandingPage() {
   const apiMode = getApiMode();
@@ -23,10 +24,13 @@ export default function LandingPage() {
               </p>
             </div>
           </div>
-          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-[#D3E3FD] text-[#0B57D0]">
-            <Lock className="w-3.5 h-3.5" />
-            Pseudonymous risk processing
-          </span>
+          <div className="flex items-center gap-2.5">
+            <InstallButton />
+            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-[#D3E3FD] text-[#0B57D0]">
+              <Lock className="w-3.5 h-3.5" />
+              Pseudonymous risk processing
+            </span>
+          </div>
         </header>
 
         <section className="mb-10">
