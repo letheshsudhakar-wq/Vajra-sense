@@ -6,7 +6,6 @@ import { Activity, Shield } from "lucide-react";
 import { usePayment } from "@/hooks/usePayment";
 import { StatusBar } from "./StatusBar";
 import { BottomNavigation } from "./BottomNavigation";
-import { PrivacyInspector } from "./PrivacyInspector";
 
 const TAB_BAR_SCREENS = new Set(["HOME", "MONEY", "YOU", "SEARCH"]);
 
@@ -73,9 +72,6 @@ export function PhoneShell({
         <div className="flex-1 min-h-0 flex flex-col relative overflow-hidden">
           {children}
         </div>
-
-        {/* Discreet collapsible Cryptographic Privacy Inspector pill */}
-        {showPrivacyPill && <PrivacyInspector />}
 
         {/* Fixed bottom navigation on main tab screens */}
         {showBottomNav && <BottomNavigation />}

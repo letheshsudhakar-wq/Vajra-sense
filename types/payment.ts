@@ -7,6 +7,7 @@ export type PaymentMachineState =
   | "AMOUNT_ENTERED"
   | "BANK_SELECTED"
   | "RISK_CHECKING"
+  | "RISK_REVIEW"
   | "RISK_WARNING"
   | "RISK_UNAVAILABLE"
   | "COOLING_OFF"
@@ -32,6 +33,7 @@ export type MobileScreenRoute =
   | "REWARDS"
   | "HISTORY"
   | "TX_DETAILS"
+  | "RISK_REVIEW"
   | "RISK_WARNING"
   | "PIN"
   | "PROCESSING"
@@ -49,6 +51,7 @@ export interface PaymentSession {
   isBankSheetOpen: boolean;
   cryptoTrace: CryptographicTrace | null;
   riskAssessment: RiskAssessment | null;
+  riskConfirmed: boolean;
   coolingOffRemaining: number;
   coolingOffCompleted: boolean;
   pinError: string | null;

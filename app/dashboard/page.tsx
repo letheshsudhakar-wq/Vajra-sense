@@ -1,12 +1,13 @@
 "use client";
 
-import { useState } from "react";
+import { useCallback, useState } from "react";
 import { Building2, BrainCircuit, Lock } from "lucide-react";
 import { getApiMode } from "@/lib/api";
 import { INITIAL_AUDIT_LOGS } from "@/lib/mock-data";
 import { explainReasonCodes } from "@/lib/explainability";
 import { computeLatencyStats } from "@/lib/telemetry";
-import { useEventStream } from "@/hooks/useEventStream";
+import { useEventStream, type ParsedSseEvent } from "@/hooks/useEventStream";
+import { useBackendHealth } from "@/hooks/useBackendHealth";
 import { Sidebar, type DashboardSection } from "@/components/dashboard/Sidebar";
 import { Overview, type DashboardMetrics } from "@/components/dashboard/Overview";
 import {
@@ -71,13 +72,148 @@ const INITIAL_METRICS: DashboardMetrics = {
 export default function DashboardPage() {
   const [section, setSection] = useState<DashboardSection>("overview");
   const [apiMode] = useState(() => getApiMode());
-  const { connectionState, logs, lastError, appendMockLog, setLogs } = useEventStream(apiMode);
-  const [metrics, setMetrics] = useState<DashboardMetrics>(INITIAL_METRICS);
-  const [txRows, setTxRows] = useState<DashboardTxRow[]>(INITIAL_TX_ROWS);
-  const [graphNodes, setGraphNodes] = useState(INITIAL_GRAPH_NODES);
-  const [graphLinks, setGraphLinks] = useState(INITIAL_GRAPH_LINKS);
+  const isLiveMode = apiMode === "live";
+  const { status: healthStatus, error: healthError } = useBackendHealth();
+  const [metrics, setMetrics] = useState<DashboardMetrics>(
+    isLiveMode
+      ? {
+          riskChecks: 0,
+          highRiskAssessments: 0,
+          completedPayments: 0,
+          cancelledPayments: 0,
+          sampleLatencyMs: 0,
+        }
+      : INITIAL_METRICS
+  );
+  const [txRows, setTxRows] = useState<DashboardTxRow[]>(isLiveMode ? [] : INITIAL_TX_ROWS);
+  const [graphNodes, setGraphNodes] = useState(isLiveMode ? [] : INITIAL_GRAPH_NODES);
+  const [graphLinks, setGraphLinks] = useState(isLiveMode ? [] : INITIAL_GRAPH_LINKS);
   const [highlightStep, setHighlightStep] = useState<number | null>(null);
   const [isSimulatingChain, setIsSimulatingChain] = useState(false);
+
+  const handleSseEvent = useCallback((event: ParsedSseEvent) => {
+    const d = event.data;
+    if (!d) return;
+
+    const shortPprt = (p: string) =>
+      p.length > 16 ? `${p.slice(0, 10)}...${p.slice(-4)}` : p;
+
+    if (event.type === "risk_scored") {
+      const src = typeof d.src_pprt === "string" ? d.src_pprt : "";
+      const dst = typeof d.dst_pprt === "string" ? d.dst_pprt : "";
+      const amount = typeof d.amount === "number" ? d.amount : 0;
+      const riskScore = typeof d.risk_score === "number" ? d.risk_score : null;
+      const riskTier =
+        d.risk_tier === "LOW" || d.risk_tier === "MEDIUM" || d.risk_tier === "HIGH"
+          ? d.risk_tier
+          : "UNKNOWN";
+      const taintScore = typeof d.taint_score === "number" ? d.taint_score : null;
+      if (!src || !dst) return;
+
+      setMetrics((prev) => ({
+        ...prev,
+        riskChecks: prev.riskChecks + 1,
+        highRiskAssessments:
+          riskTier === "HIGH" ? prev.highRiskAssessments + 1 : prev.highRiskAssessments,
+      }));
+
+      setGraphNodes((prev) => {
+        const map = new Map(prev.map((n) => [n.id, n]));
+        if (!map.has(src)) {
+          map.set(src, {
+            id: src,
+            label: shortPprt(src),
+            pprt: shortPprt(src),
+            role: "Sender",
+            bankNode: "Live Switch",
+            riskTier: "LOW",
+            riskScore: 0,
+            taintScore: 0,
+            passthrough15m: null,
+            hopsToFlagged: null,
+            reasonCodes: [],
+            val: 7,
+          });
+        }
+        const existingDst = map.get(dst);
+        map.set(dst, {
+          id: dst,
+          label: existingDst?.label ?? shortPprt(dst),
+          pprt: shortPprt(dst),
+          role: "Recipient",
+          bankNode: "Live Switch",
+          riskTier,
+          riskScore,
+          taintScore,
+          passthrough15m: existingDst?.passthrough15m ?? null,
+          hopsToFlagged: existingDst?.hopsToFlagged ?? null,
+          reasonCodes: existingDst?.reasonCodes ?? [],
+          lastUpdated: event.timestamp ?? new Date().toISOString(),
+          val: riskTier === "HIGH" ? 11 : 8,
+        });
+        return Array.from(map.values());
+      });
+
+      setGraphLinks((prev) => [
+        ...prev.filter((l) => !(l.source === src && l.target === dst && l.status === "PENDING")),
+        {
+          source: src,
+          target: dst,
+          amount,
+          hopLabel: "Pending",
+          isMuleEdge: riskTier === "HIGH",
+          status: "PENDING",
+        },
+      ]);
+      return;
+    }
+
+    if (event.type === "tx_ingested") {
+      const src = typeof d.src_pprt === "string" ? d.src_pprt : "";
+      const dst = typeof d.dst_pprt === "string" ? d.dst_pprt : "";
+      const amount = typeof d.amount === "number" ? d.amount : 0;
+      const txId = typeof d.tx_id === "string" ? d.tx_id : `TX-${Date.now()}`;
+      if (!src || !dst) return;
+
+      setMetrics((prev) => ({
+        ...prev,
+        completedPayments: prev.completedPayments + 1,
+      }));
+
+      setGraphLinks((prev) => [
+        ...prev.filter((l) => !(l.source === src && l.target === dst && l.status === "PENDING")),
+        {
+          source: src,
+          target: dst,
+          amount,
+          hopLabel: "Settled",
+          isMuleEdge: false,
+          status: "COMPLETED",
+        },
+      ]);
+
+      setTxRows((prev) => [
+        {
+          id: `live-${txId}`,
+          txId,
+          srcPprt: shortPprt(src),
+          dstPprt: shortPprt(dst),
+          amount,
+          tier: "LOW",
+          latencyMs: 0,
+          status: "COMPLETED",
+          timeLabel: new Date().toTimeString().slice(0, 8),
+          isMock: false,
+        },
+        ...prev,
+      ]);
+    }
+  }, []);
+
+  const { connectionState, logs, lastError, appendMockLog, setLogs } = useEventStream(
+    apiMode,
+    handleSseEvent
+  );
 
   const appUrl =
     typeof window !== "undefined"
@@ -202,6 +338,17 @@ export default function DashboardPage() {
       <Sidebar active={section} onSelect={setSection} />
 
       <main className="flex-1 min-w-0 p-4 sm:p-6 space-y-6 overflow-y-auto">
+        {healthStatus === "waking" && (
+          <div className="px-3.5 py-2 rounded-lg bg-[#111113] border border-[#27272A] text-xs text-[#A1A1AA] flex items-center gap-2">
+            <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
+            <span>Waking up live Render backend (`/health`)...</span>
+          </div>
+        )}
+        {healthStatus === "error" && healthError && (
+          <div className="px-3.5 py-2 rounded-lg bg-[#111113] border border-[#27272A] text-xs text-[#FF4757] flex items-center gap-2">
+            <span>Backend health check warning: {healthError}</span>
+          </div>
+        )}
         {/* Top Command Centre Header */}
         <header className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-[#27272A]">
           <div>
@@ -351,11 +498,88 @@ export default function DashboardPage() {
         )}
 
         {(showAll || section === "privacy") && (
-          <PrivacyAudit
-            logs={logs}
-            connectionState={connectionState}
-            lastError={lastError}
-          />
+          <div className="space-y-6">
+            <PrivacyAudit
+              logs={logs}
+              connectionState={connectionState}
+              lastError={lastError}
+            />
+
+            {/* Cryptographic Intelligence Panel (Command Centre Only) */}
+            {(() => {
+              const latestOprf = logs.find(
+                (l) => l.eventType === "OPRF_EVAL" || l.pprtSnippet
+              );
+              return (
+                <section className="rounded-xl bg-[#18181B] border border-[#27272A] p-5 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-medium text-[#FAFAFA]">
+                        Cryptographic Intelligence
+                      </h3>
+                      <p className="text-[11px] text-[#71717A] mt-0.5">
+                        Authorized OPRF telemetry from SSE stream. Raw VPAs, PINs, and blinding scalars are never transmitted.
+                      </p>
+                    </div>
+                    <span className="text-[10px] px-2 py-0.5 rounded bg-[#202023] border border-[#27272A] text-[#A1A1AA] font-mono">
+                      {apiMode === "live" ? "LIVE MODE" : "MOCK MODE"}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                    <div className="p-3 rounded-lg bg-[#111113] border border-[#27272A]">
+                      <div className="text-[10px] text-[#71717A]">Blinded Point B</div>
+                      <div className="font-mono text-[#FAFAFA] mt-1 truncate">
+                        Unavailable
+                      </div>
+                    </div>
+                    <div className="p-3 rounded-lg bg-[#111113] border border-[#27272A]">
+                      <div className="text-[10px] text-[#71717A]">Evaluated Point E</div>
+                      <div className="font-mono text-[#FAFAFA] mt-1 truncate">
+                        Unavailable
+                      </div>
+                    </div>
+                    <div className="p-3 rounded-lg bg-[#111113] border border-[#27272A]">
+                      <div className="text-[10px] text-[#71717A]">Derived PPRT</div>
+                      <div className="font-mono text-[#FAFAFA] mt-1 truncate">
+                        {latestOprf?.pprtSnippet || "Unavailable"}
+                      </div>
+                    </div>
+                    <div className="p-3 rounded-lg bg-[#111113] border border-[#27272A]">
+                      <div className="text-[10px] text-[#71717A]">OPRF Protocol</div>
+                      <div className="font-mono text-[#FAFAFA] mt-1">
+                        RFC 9497 ristretto255-SHA512
+                      </div>
+                    </div>
+                    <div className="p-3 rounded-lg bg-[#111113] border border-[#27272A]">
+                      <div className="text-[10px] text-[#71717A]">Processing Status</div>
+                      <div className="font-mono text-[#FAFAFA] mt-1">
+                        {connectionState}
+                      </div>
+                    </div>
+                    <div className="p-3 rounded-lg bg-[#111113] border border-[#27272A]">
+                      <div className="text-[10px] text-[#71717A]">OPRF Latency</div>
+                      <div className="font-mono text-[#FAFAFA] mt-1">
+                        Unavailable
+                      </div>
+                    </div>
+                    <div className="p-3 rounded-lg bg-[#111113] border border-[#27272A]">
+                      <div className="text-[10px] text-[#71717A]">Processing Timestamp</div>
+                      <div className="font-mono text-[#FAFAFA] mt-1">
+                        {latestOprf?.timestamp || "Unavailable"}
+                      </div>
+                    </div>
+                    <div className="p-3 rounded-lg bg-[#111113] border border-[#27272A]">
+                      <div className="text-[10px] text-[#71717A]">Environment Mode</div>
+                      <div className="font-mono text-[#FAFAFA] mt-1">
+                        {apiMode === "live" ? "Live Backend" : "Local Mock"}
+                      </div>
+                    </div>
+                  </div>
+                </section>
+              );
+            })()}
+          </div>
         )}
 
         {(showAll || section === "controls") && (

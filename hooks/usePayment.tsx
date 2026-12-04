@@ -53,6 +53,7 @@ const INITIAL_SESSION: PaymentSession = {
   isBankSheetOpen: false,
   cryptoTrace: null,
   riskAssessment: null,
+  riskConfirmed: false,
   coolingOffRemaining: 0,
   coolingOffCompleted: false,
   pinError: null,
@@ -193,13 +194,27 @@ export function PaymentProvider({ children }: { children: React.ReactNode }) {
   );
 
   const submitAmount = useCallback((amount: number, note: string) => {
-    setSession((prev) => ({
-      ...prev,
-      machineState: assertTransition(prev.machineState, "AMOUNT_ENTERED"),
-      amount,
-      note,
-      isBankSheetOpen: true,
-    }));
+    setSession((prev) => {
+      if (
+        prev.machineState === "RISK_CHECKING" ||
+        prev.machineState === "PIN_ENTRY" ||
+        prev.machineState === "PROCESSING"
+      ) {
+        return prev;
+      }
+      riskRequestSeqRef.current += 1;
+      return {
+        ...prev,
+        machineState: assertTransition(prev.machineState, "AMOUNT_ENTERED"),
+        amount,
+        note,
+        isBankSheetOpen: true,
+        riskAssessment: null,
+        riskConfirmed: false,
+        coolingOffRemaining: 0,
+        coolingOffCompleted: false,
+      };
+    });
   }, []);
 
   const openBankSheet = useCallback(() => {
@@ -263,7 +278,8 @@ export function PaymentProvider({ children }: { children: React.ReactNode }) {
           machineState: assertTransition(prev.machineState, "RISK_UNAVAILABLE"),
           cryptoTrace: result.trace,
           riskAssessment: result.assessment,
-          activeScreen: "RISK_WARNING",
+          riskConfirmed: false,
+          activeScreen: "RISK_REVIEW",
         }));
         return;
       }
@@ -276,34 +292,55 @@ export function PaymentProvider({ children }: { children: React.ReactNode }) {
         tier: result.assessment.riskTier,
       });
 
-      if (
-        result.assessment.riskTier === "HIGH" ||
-        result.assessment.riskTier === "MEDIUM"
-      ) {
+      if (result.assessment.riskTier === "HIGH") {
         const coolSeconds = Math.max(10, result.assessment.coolingOffSeconds || 10);
         setSession((prev) => {
-          const warnState = assertTransition(prev.machineState, "RISK_WARNING");
-          const coolState = assertTransition(warnState, "COOLING_OFF");
+          const reviewState = assertTransition(prev.machineState, "RISK_REVIEW");
+          const coolState = assertTransition(reviewState, "COOLING_OFF");
           return {
             ...prev,
             machineState: coolState,
             cryptoTrace: result.trace,
             riskAssessment: result.assessment,
+            riskConfirmed: false,
             coolingOffRemaining: coolSeconds,
             coolingOffCompleted: false,
-            activeScreen: "RISK_WARNING",
+            activeScreen: "RISK_REVIEW",
           };
         });
         return;
       }
 
-      // Low risk: proceed cleanly to simulated UPI PIN entry
+      if (result.assessment.riskTier === "MEDIUM") {
+        const coolSeconds = result.assessment.coolingOffSeconds || 0;
+        setSession((prev) => {
+          const reviewState = assertTransition(prev.machineState, "RISK_REVIEW");
+          const nextState =
+            coolSeconds > 0 ? assertTransition(reviewState, "COOLING_OFF") : reviewState;
+          return {
+            ...prev,
+            machineState: nextState,
+            cryptoTrace: result.trace,
+            riskAssessment: result.assessment,
+            riskConfirmed: false,
+            coolingOffRemaining: coolSeconds,
+            coolingOffCompleted: coolSeconds <= 0,
+            activeScreen: "RISK_REVIEW",
+          };
+        });
+        return;
+      }
+
+      // Low risk: require explicit customer review on RecipientRiskScreen before PIN_ENTRY
       setSession((prev) => ({
         ...prev,
-        machineState: assertTransition(prev.machineState, "PIN_ENTRY"),
+        machineState: assertTransition(prev.machineState, "RISK_REVIEW"),
         cryptoTrace: result.trace,
         riskAssessment: result.assessment,
-        activeScreen: "PIN",
+        riskConfirmed: false,
+        coolingOffRemaining: 0,
+        coolingOffCompleted: true,
+        activeScreen: "RISK_REVIEW",
       }));
     },
     [apiMode, evaluateRecipientRisk]
@@ -347,11 +384,19 @@ export function PaymentProvider({ children }: { children: React.ReactNode }) {
 
   const proceedAfterCoolingOff = useCallback(() => {
     setSession((prev) => {
-      if (prev.machineState !== "COOLING_OFF" || prev.coolingOffRemaining > 0) {
+      if (
+        !prev.riskAssessment ||
+        prev.riskAssessment.riskTier === "UNKNOWN" ||
+        prev.coolingOffRemaining > 0
+      ) {
+        return prev;
+      }
+      if (prev.machineState !== "RISK_REVIEW" && prev.machineState !== "COOLING_OFF") {
         return prev;
       }
       return {
         ...prev,
+        riskConfirmed: true,
         machineState: assertTransition(prev.machineState, "PIN_ENTRY"),
         activeScreen: "PIN",
       };

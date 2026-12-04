@@ -140,13 +140,16 @@ export function AmountScreen() {
       {/* Bottom-right rounded blue proceed button */}
       <div className="px-5 pb-6 flex items-center justify-between shrink-0">
         <span className="text-[11px] text-[#5F6368]">
-          Pre-PIN risk check runs next
+          {session.machineState === "RISK_CHECKING"
+            ? "Checking recipient safety..."
+            : ""}
         </span>
         <button
           type="button"
           onClick={handleProceed}
+          disabled={session.machineState === "RISK_CHECKING"}
           aria-label="Proceed to select bank account"
-          className="w-14 h-12 rounded-2xl bg-[#0B57D0] text-white flex items-center justify-center shadow-sm hover:bg-[#0948B3] transition-colors cursor-pointer"
+          className="w-14 h-12 rounded-2xl bg-[#0B57D0] text-white flex items-center justify-center shadow-sm hover:bg-[#0948B3] transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
         >
           <ArrowRight className="w-5 h-5" />
         </button>

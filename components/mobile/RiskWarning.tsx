@@ -1,18 +1,15 @@
 "use client";
 
-import { useState } from "react";
 import {
   ShieldAlert,
   ShieldQuestion,
-  ChevronDown,
-  ChevronUp,
   Clock,
   RefreshCw,
   ArrowLeft,
   CheckCircle2,
 } from "lucide-react";
 import { usePayment } from "@/hooks/usePayment";
-import { formatInr, truncateHex } from "@/lib/utils";
+import { formatInr } from "@/lib/utils";
 
 export function RiskWarning() {
   const {
@@ -21,7 +18,6 @@ export function RiskWarning() {
     proceedAfterCoolingOff,
     retryRiskCheck,
   } = usePayment();
-  const [showTech, setShowTech] = useState(false);
 
   const assessment = session.riskAssessment;
   const recipient = session.selectedRecipient;
@@ -232,59 +228,28 @@ export function RiskWarning() {
           </span>
         </div>
 
-        {/* Expandable Technical Explanation */}
-        <div className="border border-[#DADCE0] rounded-xl overflow-hidden">
-          <button
-            type="button"
-            onClick={() => setShowTech((v) => !v)}
-            className="w-full px-3.5 py-2.5 bg-white flex items-center justify-between text-[12px] font-medium text-[#0B57D0] cursor-pointer"
-          >
-            <span>Technical Risk Explanation ({assessment.source.toUpperCase()})</span>
-            {showTech ? (
-              <ChevronUp className="w-4 h-4" />
-            ) : (
-              <ChevronDown className="w-4 h-4" />
-            )}
-          </button>
-          {showTech && (
-            <div className="px-3.5 pb-3 pt-1 bg-[#F5F7FB] border-t border-[#DADCE0] text-[11px] text-[#202124] space-y-1.5">
-              <div className="flex justify-between">
-                <span className="text-[#5F6368]">Risk Score / Latency:</span>
-                <span className="font-mono">
-                  {assessment.riskScore.toFixed(2)} • {assessment.latencyMs.toFixed(1)} ms
-                </span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-[#5F6368]">15m Pass-Through Ratio:</span>
-                <span className="font-mono">
-                  {Math.round(assessment.graphContext.passthrough_ratio_15m * 100)}%
-                </span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-[#5F6368]">Taint Score / Hops:</span>
-                <span className="font-mono">
-                  {assessment.graphContext.taint_score.toFixed(2)} •{" "}
-                  {assessment.graphContext.hops_to_flagged ?? "N/A"} hops
-                </span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-[#5F6368]">Destination PPRT:</span>
-                <span className="font-mono">
-                  {truncateHex(assessment.dstPprt, 10, 6)}
-                </span>
-              </div>
-              <div className="pt-1 flex flex-wrap gap-1">
-                {assessment.reasonCodes.map((code) => (
-                  <span
-                    key={code}
-                    className="px-2 py-0.5 rounded bg-white border border-[#DADCE0] font-mono text-[10px] text-[#5F6368]"
-                  >
-                    {code}
-                  </span>
-                ))}
-              </div>
+        {/* Customer-facing Risk Score & Status */}
+        <div className="p-3.5 rounded-2xl bg-[#F5F7FB] border border-[#DADCE0] flex items-center justify-between">
+          <div>
+            <div className="text-[12px] text-[#5F6368]">Recipient Risk Score</div>
+            <div className="text-[18px] font-semibold text-[#202124]">
+              {Math.round(assessment.riskScore * 100)}/100
             </div>
-          )}
+          </div>
+          <div className="text-right">
+            <div className="text-[12px] text-[#5F6368]">Risk Status</div>
+            <span
+              className={`inline-block mt-0.5 px-2.5 py-0.5 rounded-full text-[12px] font-semibold ${
+                assessment.riskTier === "LOW"
+                  ? "bg-[#E6F4EA] text-[#188038]"
+                  : assessment.riskTier === "MEDIUM"
+                    ? "bg-[#FEF7E0] text-[#B06000]"
+                    : "bg-[#FCE8E6] text-[#D93025]"
+              }`}
+            >
+              {assessment.riskTier}
+            </span>
+          </div>
         </div>
       </div>
 

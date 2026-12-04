@@ -7,7 +7,17 @@ import { createEventStreamClient, type StreamConnectionState } from "@/lib/sse";
 import type { ApiMode } from "@/types/api";
 import type { AuditLogEntry } from "@/types/risk";
 
-export function useEventStream(modeOverride?: ApiMode) {
+export interface ParsedSseEvent {
+  id?: string;
+  type: string;
+  timestamp?: string;
+  data?: Record<string, unknown>;
+}
+
+export function useEventStream(
+  modeOverride?: ApiMode,
+  onEvent?: (event: ParsedSseEvent) => void
+) {
   const mode = modeOverride ?? getApiMode();
   const [connectionState, setConnectionState] = useState<StreamConnectionState>(
     mode === "mock" ? "MOCK_STANDBY" : "DISCONNECTED"
@@ -23,12 +33,46 @@ export function useEventStream(modeOverride?: ApiMode) {
         onMessage: (rawData) => {
           const now = new Date();
           const timestamp = now.toTimeString().split(" ")[0] + `.${String(now.getMilliseconds()).padStart(3, "0")}`;
+          let parsed: ParsedSseEvent | null = null;
+          try {
+            const obj = JSON.parse(rawData) as Record<string, unknown>;
+            if (obj && typeof obj.type === "string") {
+              parsed = {
+                id: typeof obj.id === "string" ? obj.id : undefined,
+                type: obj.type,
+                timestamp: typeof obj.timestamp === "string" ? obj.timestamp : undefined,
+                data:
+                  obj.data && typeof obj.data === "object"
+                    ? (obj.data as Record<string, unknown>)
+                    : undefined,
+              };
+            }
+          } catch {
+            // Non-JSON SSE payload; keep raw detail
+          }
+
+          if (parsed && onEvent) {
+            onEvent(parsed);
+          }
+
+          const eventType =
+            parsed?.type === "risk_scored"
+              ? "RISK_SCORE"
+              : parsed?.type === "tx_ingested"
+                ? "TX_INGEST"
+                : "SSE_CONNECT";
+
+          const pprt =
+            (typeof parsed?.data?.dst_pprt === "string" && parsed.data.dst_pprt) ||
+            (typeof parsed?.data?.src_pprt === "string" && parsed.data.src_pprt) ||
+            "live_sse_payload";
+
           setLogs((prev) => [
             {
               id: `sse-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
               timestamp,
-              eventType: "SSE_CONNECT",
-              pprtSnippet: "live_sse_payload",
+              eventType,
+              pprtSnippet: pprt.length > 16 ? `${pprt.slice(0, 12)}...${pprt.slice(-4)}` : pprt,
               detail: rawData.slice(0, 140),
               isMock: false,
             },

@@ -5,8 +5,13 @@ export interface OprfEvaluateRequest {
 }
 
 export interface OprfEvaluateResponse {
+  ciphersuite?: string;
+  mode?: string;
   evaluated_element: string;
   eval_ms: number;
+  evaluated_element_b64?: string;
+  evaluated_element_hex?: string;
+  oprf_output_hex?: string;
 }
 
 export interface RiskScoreRequest {
@@ -42,10 +47,31 @@ export interface TxIngestRequest {
   ts: number;
 }
 
+export interface TaintedNodeUpdate {
+  node: string;
+  previous_taint: number;
+  new_taint: number;
+  hop: number;
+}
+
 export interface TxIngestResponse {
   status?: string;
   tx_id?: string;
+  src_pprt?: string;
+  dst_pprt?: string;
+  sender?: string;
+  receiver?: string;
+  amount?: number;
+  taint_decay_factor?: number;
+  sender_taint?: number;
+  receiver_taint?: number;
+  propagated_nodes?: TaintedNodeUpdate[];
   [key: string]: unknown;
+}
+
+export interface HealthResponse {
+  status: string;
+  redis?: boolean;
 }
 
 export interface ApiErrorDetail {

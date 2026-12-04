@@ -27,6 +27,11 @@ export interface GraphNode {
   passthrough15m: number | null;
   hopsToFlagged: number | null;
   reasonCodes: string[];
+  incomingCount?: number;
+  outgoingCount?: number;
+  totalReceived?: number;
+  totalTransferred?: number;
+  lastUpdated?: string | null;
   val: number;
 }
 
@@ -36,6 +41,7 @@ export interface GraphLink {
   amount: number;
   hopLabel: string;
   isMuleEdge: boolean;
+  status?: "PENDING" | "COMPLETED" | "CANCELLED" | "FAILED";
 }
 
 export const INITIAL_GRAPH_NODES: GraphNode[] = [
@@ -246,10 +252,10 @@ export function MuleNetwork({
         <div className="px-4 py-3 border-b border-[#27272A] flex flex-wrap items-center justify-between gap-2">
           <div>
             <h3 className="text-sm font-medium text-[#FAFAFA]">
-              Pseudonymous Multi-Hop Graph (Victim U → Mule A → Mule B → Cash-out C)
+              Live Transaction &amp; Mule Network
             </h3>
             <p className="text-xs text-[#A1A1AA]">
-              Click any node to inspect risk tier, taint decay, and transaction flow
+              Real-time payment relationships and cross-bank fraud intelligence
             </p>
           </div>
           <div className="flex items-center gap-3 text-[11px]">
@@ -316,7 +322,17 @@ export function MuleNetwork({
             </button>
           </div>
 
-          <ForceGraph2D
+          {nodes.length === 0 ? (
+            <div className="h-[380px] flex flex-col items-center justify-center text-center px-6 space-y-1.5">
+              <p className="text-sm font-medium text-[#FAFAFA]">
+                Waiting for transaction activity
+              </p>
+              <p className="text-xs text-[#71717A] max-w-[300px]">
+                Initiate a payment from the customer application to visualize the network.
+              </p>
+            </div>
+          ) : (
+            <ForceGraph2D
             ref={fgRef}
             width={width}
             height={380}
@@ -438,6 +454,7 @@ export function MuleNetwork({
               if (found) setSelectedNode(found);
             }}
           />
+          )}
 
           {activeHighlightStep !== null && (
             <div className="absolute top-3 left-3 px-3 py-1.5 rounded-lg bg-[#FF4757]/20 border border-[#FF4757]/40 text-xs text-[#FF4757]">
@@ -449,6 +466,17 @@ export function MuleNetwork({
 
       {/* Selected Node Inspector */}
       <div className="rounded-xl bg-[#18181B] border border-[#27272A] p-4 flex flex-col justify-between">
+        {!selectedNode ? (
+          <div className="my-auto text-center py-12 space-y-1.5">
+            <p className="text-xs font-medium text-[#FAFAFA]">
+              No node selected
+            </p>
+            <p className="text-[11px] text-[#71717A]">
+              Click any node in the graph to inspect risk intelligence.
+            </p>
+          </div>
+        ) : (
+        <>
         <div className="space-y-4">
           <div className="flex items-center justify-between">
             <span className="text-xs font-medium uppercase tracking-wider text-slate-400">
@@ -573,6 +601,8 @@ export function MuleNetwork({
             ? "Simulated demo topology. Live Redis multi-hop state binds in live mode."
             : "Live pseudonymous network topology."}
         </div>
+        </>
+        )}
       </div>
     </div>
   );

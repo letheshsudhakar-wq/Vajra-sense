@@ -180,7 +180,7 @@ export function ProfileScreen() {
                 DPDP Cryptographic Privacy
               </div>
               <div className="text-[11px] text-[#5F6368]">
-                Raw VPAs stay on device; only OPRF blinded points leave device
+                Recipient identifiers stay on your device during verification
               </div>
             </div>
           </div>

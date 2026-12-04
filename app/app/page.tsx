@@ -2,6 +2,7 @@
 
 import { AnimatePresence, motion } from "framer-motion";
 import { PaymentProvider, usePayment } from "@/hooks/usePayment";
+import { useBackendHealth } from "@/hooks/useBackendHealth";
 import { PhoneShell } from "@/components/mobile/PhoneShell";
 import { SplashScreen } from "@/components/mobile/SplashScreen";
 import { HomeScreen } from "@/components/mobile/HomeScreen";
@@ -17,6 +18,7 @@ import { BillsScreen } from "@/components/mobile/BillsScreen";
 import { RewardsScreen } from "@/components/mobile/RewardsScreen";
 import { TransactionHistory } from "@/components/mobile/TransactionHistory";
 import { TransactionDetails } from "@/components/mobile/TransactionDetails";
+import { RecipientRiskScreen } from "@/components/mobile/RecipientRiskScreen";
 import { RiskWarning } from "@/components/mobile/RiskWarning";
 import { PinScreen } from "@/components/mobile/PinScreen";
 import { ProcessingScreen } from "@/components/mobile/ProcessingScreen";
@@ -24,6 +26,7 @@ import { SuccessScreen } from "@/components/mobile/SuccessScreen";
 
 function MobileRouter() {
   const { session } = usePayment();
+  const { status: healthStatus } = useBackendHealth();
   const screen = session.activeScreen;
 
   const renderScreen = () => {
@@ -58,6 +61,8 @@ function MobileRouter() {
         return <TransactionHistory />;
       case "TX_DETAILS":
         return <TransactionDetails />;
+      case "RISK_REVIEW":
+        return <RecipientRiskScreen />;
       case "RISK_WARNING":
         return <RiskWarning />;
       case "PIN":
@@ -73,6 +78,12 @@ function MobileRouter() {
 
   return (
     <PhoneShell darkStatusBar={screen === "SCANNER"}>
+      {healthStatus === "waking" && (
+        <div className="px-3 py-1 bg-[#18181B] text-[#FAFAFA] text-[11px] flex items-center justify-center gap-2 border-b border-white/10">
+          <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
+          <span>Waking up live backend...</span>
+        </div>
+      )}
       <AnimatePresence mode="wait" initial={false}>
         <motion.div
           key={screen}

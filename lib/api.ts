@@ -1,6 +1,7 @@
 import type {
   ApiErrorDetail,
   ApiMode,
+  HealthResponse,
   OprfEvaluateRequest,
   OprfEvaluateResponse,
   RiskScoreRequest,
@@ -10,10 +11,12 @@ import type {
 } from "@/types/api";
 import { ALL_DEMO_RECIPIENTS } from "./mock-data";
 
-const DEFAULT_TIMEOUT_MS = 5000;
+const DEFAULT_TIMEOUT_MS = 10000;
+const HEALTH_TIMEOUT_MS = 35000;
+const LIVE_RENDER_URL = "https://vajra-sense.onrender.com";
 
 export function getApiBaseUrl(): string {
-  return (process.env.NEXT_PUBLIC_API_URL || "").replace(/\/+$/, "");
+  return (process.env.NEXT_PUBLIC_API_URL || LIVE_RENDER_URL).replace(/\/+$/, "");
 }
 
 export function getApiMode(): ApiMode {
@@ -21,6 +24,54 @@ export function getApiMode(): ApiMode {
   if (configured === "live") return "live";
   if (configured === "mock") return "mock";
   return "mock";
+}
+
+export async function checkBackendHealth(options?: {
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}): Promise<HealthResponse> {
+  const baseUrl = getApiBaseUrl();
+  const timeoutMs = options?.timeoutMs ?? HEALTH_TIMEOUT_MS;
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  const onExternalAbort = () => controller.abort();
+  options?.signal?.addEventListener("abort", onExternalAbort, { once: true });
+
+  try {
+    const res = await fetch(`${baseUrl}/health`, {
+      method: "GET",
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      throw new ApiRequestError({
+        message: `Health check failed with status ${res.status}`,
+        status: res.status,
+        endpoint: "/health",
+      });
+    }
+    return (await res.json()) as HealthResponse;
+  } catch (err) {
+    if (err instanceof ApiRequestError) throw err;
+    throw new ApiRequestError({
+      message: timedOut
+        ? "Backend wake-up timed out. Render free-tier may still be starting."
+        : err instanceof Error
+          ? err.message
+          : "Network error during health check.",
+      endpoint: "/health",
+      isTimeoutError: timedOut,
+      isNetworkError: true,
+    });
+  } finally {
+    clearTimeout(timer);
+    options?.signal?.removeEventListener("abort", onExternalAbort);
+  }
 }
 
 export class ApiRequestError extends Error {

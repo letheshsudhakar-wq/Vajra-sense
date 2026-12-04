@@ -87,6 +87,8 @@ function testPaymentStateMachineEnforcement() {
   s = assertTransition(s, "AMOUNT_ENTERED");
   s = assertTransition(s, "BANK_SELECTED");
   s = assertTransition(s, "RISK_CHECKING");
+  assert.equal(canTransition(s, "PIN_ENTRY"), false, "Cannot bypass RISK_REVIEW to PIN_ENTRY");
+  s = assertTransition(s, "RISK_REVIEW");
   s = assertTransition(s, "PIN_ENTRY");
   s = assertTransition(s, "PROCESSING");
   s = assertTransition(s, "SUCCESS");
