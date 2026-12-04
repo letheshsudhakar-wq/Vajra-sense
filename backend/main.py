@@ -4,6 +4,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import logging
 import math
 import os
 import time
@@ -14,7 +15,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator, Literal, Optional
 
+import joblib
 import nacl.bindings
+import numpy as np
 import redis.asyncio as aioredis
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -22,9 +25,27 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, model_validator
 
+logger = logging.getLogger("vajrasense")
+
 # Load backend/.env (utf-8-sig handles optional UTF-8 BOM without altering .env).
-ENV_PATH = Path(__file__).resolve().parent / ".env"
+BASE_DIR = Path(__file__).resolve().parent
+ENV_PATH = BASE_DIR / ".env"
+MODEL_PATH = BASE_DIR / "model_lgbm.joblib"
 load_dotenv(dotenv_path=ENV_PATH, override=False, encoding="utf-8-sig")
+
+DEFAULT_FEATURE_COLS = [
+    "taint_score",
+    "passthrough_ratio",
+    "tx_velocity_per_hour",
+    "round_amount_ratio",
+    "night_tx_ratio",
+    "counterparty_diversity",
+    "tenure_days",
+    "is_merchant_acct",
+    "trust_shield_score",
+    "total_tx_count",
+    "avg_tx_amount",
+]
 
 REDIS_URL = os.getenv("REDIS_URL", "")
 OPRF_SECRET_KEY_RAW = os.getenv("OPRF_SECRET_KEY", "")
@@ -377,12 +398,33 @@ class EventBroadcaster:
 broadcaster = EventBroadcaster()
 redis_client: Optional[aioredis.Redis] = None
 oprf_scalar: bytes = b""
+ml_model_bundle: Optional[dict[str, Any]] = None
+
+
+def _load_ml_model() -> Optional[dict[str, Any]]:
+    if not MODEL_PATH.exists():
+        logger.warning("ML model not found at %s; using heuristic risk scoring fallback.", MODEL_PATH)
+        return None
+    try:
+        bundle = joblib.load(MODEL_PATH)
+        if not isinstance(bundle, dict) or "model" not in bundle:
+            logger.warning("Unexpected model bundle format at %s; using heuristic fallback.", MODEL_PATH)
+            return None
+        return {
+            "model": bundle["model"],
+            "feature_cols": list(bundle.get("feature_cols") or DEFAULT_FEATURE_COLS),
+            "high_threshold": float(bundle.get("high_threshold", 0.05)),
+        }
+    except Exception as exc:
+        logger.warning("Failed to load %s (%s); using heuristic fallback.", MODEL_PATH, exc)
+        return None
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-    global redis_client, oprf_scalar
+    global redis_client, oprf_scalar, ml_model_bundle
     oprf_scalar = _load_oprf_scalar(OPRF_SECRET_KEY_RAW)
+    ml_model_bundle = _load_ml_model()
     if REDIS_URL:
         redis_client = aioredis.from_url(
             REDIS_URL,
@@ -710,6 +752,12 @@ async def _get_node_state(r: aioredis.Redis, node_id: str) -> dict[str, Any]:
         "outflow_15m": outflow_15m,
         "in_degree": int(in_deg or 0),
         "out_degree": int(out_deg or 0),
+        "tx_velocity_per_hour": float(data["tx_velocity_per_hour"]) if "tx_velocity_per_hour" in data else None,
+        "round_amount_ratio": float(data["round_amount_ratio"]) if "round_amount_ratio" in data else None,
+        "night_tx_ratio": float(data["night_tx_ratio"]) if "night_tx_ratio" in data else None,
+        "counterparty_diversity": float(data["counterparty_diversity"]) if "counterparty_diversity" in data else None,
+        "tenure_days": float(data["tenure_days"]) if "tenure_days" in data else None,
+        "is_merchant_acct": float(data["is_merchant_acct"]) if "is_merchant_acct" in data else None,
         "last_seen": data.get("last_seen"),
     }
 
@@ -966,6 +1014,82 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
     tx_count = max(target_state["tx_count"], token_state["tx_count"])
     passthrough_ratio_15m = round(outflow_15m / inflow_15m, 4) if inflow_15m > 0 else 0.0
 
+    # Assemble 11-feature vector from payee Redis state + incoming transaction context
+    tx_velocity_per_hour = (
+        primary_state["tx_velocity_per_hour"]
+        if primary_state["tx_velocity_per_hour"] is not None
+        else (float(tx_count) * 4.0 if inflow_15m > 0 else float(tx_count))
+    )
+    if primary_state["round_amount_ratio"] is not None:
+        round_amount_ratio = primary_state["round_amount_ratio"]
+    elif payload.amount > 0 and payload.amount % 500 == 0:
+        round_amount_ratio = 1.0
+    elif payload.amount > 0 and payload.amount % 100 == 0:
+        round_amount_ratio = 0.5
+    else:
+        round_amount_ratio = 0.0
+
+    if primary_state["night_tx_ratio"] is not None:
+        night_tx_ratio = primary_state["night_tx_ratio"]
+    else:
+        dt = (
+            datetime.fromtimestamp(payload.ts, tz=timezone.utc)
+            if payload.ts is not None
+            else datetime.now(timezone.utc)
+        )
+        # Approximate IST (+5:30) night window (23:00 - 05:59 IST)
+        ist_hour = (dt.hour + 5 + (1 if dt.minute >= 30 else 0)) % 24
+        night_tx_ratio = 1.0 if (ist_hour >= 23 or ist_hour < 6) else 0.0
+
+    counterparty_diversity = (
+        primary_state["counterparty_diversity"]
+        if primary_state["counterparty_diversity"] is not None
+        else float(in_degree + out_degree)
+    )
+    tenure_days = (
+        primary_state["tenure_days"]
+        if primary_state["tenure_days"] is not None
+        else (365.0 if trust_shield >= 0.8 else (7.0 if taint_score > 0 else 180.0))
+    )
+    is_merchant_acct = (
+        primary_state["is_merchant_acct"]
+        if primary_state["is_merchant_acct"] is not None
+        else (1.0 if trust_shield >= 0.8 else 0.0)
+    )
+    avg_tx_amount = (
+        inflow_15m / max(tx_count, 1)
+        if inflow_15m > 0 and tx_count > 0
+        else float(payload.amount)
+    )
+
+    feature_map: dict[str, float] = {
+        "taint_score": float(taint_score),
+        "passthrough_ratio": float(passthrough_ratio_15m),
+        "tx_velocity_per_hour": float(tx_velocity_per_hour),
+        "round_amount_ratio": float(round_amount_ratio),
+        "night_tx_ratio": float(night_tx_ratio),
+        "counterparty_diversity": float(counterparty_diversity),
+        "tenure_days": float(tenure_days),
+        "is_merchant_acct": float(is_merchant_acct),
+        "trust_shield_score": float(trust_shield),
+        "total_tx_count": float(tx_count),
+        "avg_tx_amount": float(avg_tx_amount),
+    }
+
+    ml_raw_prob: Optional[float] = None
+    ml_risk = 0.0
+    if ml_model_bundle is not None:
+        try:
+            feature_cols = ml_model_bundle["feature_cols"]
+            high_threshold = float(ml_model_bundle["high_threshold"])
+            vec = np.array([[feature_map.get(col, 0.0) for col in feature_cols]], dtype=float)
+            ml_raw_prob = float(ml_model_bundle["model"].predict_proba(vec)[:, 1][0])
+            ml_risk = round(min(1.0, ml_raw_prob / max(high_threshold, 0.05) * 0.75), 4)
+        except Exception as exc:
+            logger.warning("ML inference failed (%s); falling back to heuristic scoring.", exc)
+            ml_raw_prob = None
+            ml_risk = 0.0
+
     reason_codes: list[str] = []
     reasons: list[str] = []
 
@@ -1015,10 +1139,16 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
             reason_codes.append("NEW_PAYEE_INTERACTION")
             reasons.append("First-time payment to an unfamiliar payee")
 
-        combined = round(
-            min(1.0, max(taint_score, 0.70 * taint_score + velocity_risk + amount_risk + new_payee_risk)),
-            4,
+        heuristic_score = min(
+            1.0,
+            max(taint_score, 0.70 * taint_score + velocity_risk + amount_risk + new_payee_risk),
         )
+        blended_score = max(ml_risk, taint_score)
+        combined = round(min(1.0, max(blended_score, heuristic_score)), 4)
+
+        if ml_risk > 0.0:
+            reason_codes.append("LGBM_BEHAVIOURAL_RISK_SCORE")
+            reasons.append(f"LightGBM behavioural classifier risk signal ({ml_risk:.2f})")
 
     if combined >= 0.75:
         risk_tier: Literal["LOW", "MEDIUM", "HIGH", "UNKNOWN"] = "HIGH"
@@ -1054,6 +1184,9 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
         "outflow_15m": round(outflow_15m, 2),
         "passthrough_ratio": passthrough_ratio_15m,
         "trust_shield": round(trust_shield, 6),
+        "ml_model_loaded": ml_model_bundle is not None,
+        "ml_raw_prob": round(ml_raw_prob, 6) if ml_raw_prob is not None else None,
+        "ml_risk": ml_risk,
     }
 
     await broadcaster.publish(
