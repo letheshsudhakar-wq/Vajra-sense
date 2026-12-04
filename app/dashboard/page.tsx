@@ -198,24 +198,24 @@ export default function DashboardPage() {
   const showAll = section === "overview";
 
   return (
-    <div className="min-h-screen bg-[#080D18] text-slate-100 flex flex-col lg:flex-row">
+    <div className="min-h-screen bg-[#09090B] text-[#FAFAFA] flex flex-col lg:flex-row">
       <Sidebar active={section} onSelect={setSection} />
 
       <main className="flex-1 min-w-0 p-4 sm:p-6 space-y-6 overflow-y-auto">
         {/* Top Command Centre Header */}
-        <header className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-800">
+        <header className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-[#27272A]">
           <div>
-            <h1 className="text-xl sm:text-2xl font-semibold text-white tracking-tight">
-              VajraSense Fraud Intelligence Command Centre
+            <h1 className="text-xl sm:text-2xl font-semibold text-[#FAFAFA] tracking-tight">
+              Fraud Intelligence Command Centre
             </h1>
-            <p className="text-xs text-slate-400 mt-0.5">
-              Zero-PII Cross-Bank Mule Graph &amp; Pre-PIN Risk Operations • Phase 1 Foundation
+            <p className="text-xs text-[#A1A1AA] mt-0.5">
+              Cross-bank mule detection and pre-PIN risk intelligence
             </p>
           </div>
           <div className="flex items-center gap-2">
-            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#111C2E] border border-slate-700 text-xs text-[#00D4AA]">
-              <Lock className="w-3.5 h-3.5" />
-              DPDP Safe Harbor Active
+            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-[#18181B] border border-[#27272A] text-xs text-[#A1A1AA]">
+              <Lock className="w-3.5 h-3.5 text-[#71717A]" />
+              Pseudonymous Risk Processing
             </span>
           </div>
         </header>
@@ -237,11 +237,11 @@ export default function DashboardPage() {
         )}
 
         {(showAll || section === "crossbank") && (
-          <section className="rounded-xl bg-[#111C2E] border border-slate-800 p-5">
+          <section className="rounded-xl bg-[#18181B] border border-[#27272A] p-5">
             <div className="flex items-center gap-2 mb-3">
-              <Building2 className="w-4 h-4 text-[#00D4AA]" />
-              <h3 className="text-sm font-medium text-white">
-                Cross-Bank PPRT Intelligence (Mock Phase 1 Preview)
+              <Building2 className="w-4 h-4 text-[#A1A1AA]" />
+              <h3 className="text-sm font-medium text-[#FAFAFA]">
+                Cross-Bank PPRT Intelligence (Simulation Mode)
               </h3>
             </div>
             <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
@@ -259,16 +259,16 @@ export default function DashboardPage() {
                 {
                   bank: "Bank C/D Switch (Mule B → C)",
                   pprt: "pprt_3a71b0e4...8c20",
-                  note: "Decayed taint propagated across bank boundaries in <25ms target",
+                  note: "Decayed taint propagated across bank boundaries",
                 },
               ].map((item) => (
                 <div
                   key={item.bank}
-                  className="p-3.5 rounded-lg bg-[#080D18] border border-slate-800 space-y-1.5"
+                  className="p-3.5 rounded-lg bg-[#111113] border border-[#27272A] space-y-1.5"
                 >
-                  <div className="font-medium text-white">{item.bank}</div>
-                  <div className="font-mono text-[#00D4AA] text-[11px]">{item.pprt}</div>
-                  <p className="text-slate-400 text-[11px] leading-relaxed">
+                  <div className="font-medium text-[#FAFAFA]">{item.bank}</div>
+                  <div className="font-mono text-[#A1A1AA] text-[11px]">{item.pprt}</div>
+                  <p className="text-[#71717A] text-[11px] leading-relaxed">
                     {item.note}
                   </p>
                 </div>
@@ -278,18 +278,18 @@ export default function DashboardPage() {
         )}
 
         {(showAll || section === "explainability") && (
-          <section className="rounded-xl bg-[#111C2E] border border-slate-800 p-5 space-y-4">
+          <section className="rounded-xl bg-[#18181B] border border-[#27272A] p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <BrainCircuit className="w-4 h-4 text-[#00D4AA]" />
-                <h3 className="text-sm font-medium text-white">
+                <BrainCircuit className="w-4 h-4 text-[#A1A1AA]" />
+                <h3 className="text-sm font-medium text-[#FAFAFA]">
                   AI Explainability (Reason Codes &amp; Latency Telemetry)
                 </h3>
               </div>
-              <span className="text-[10px] px-2 py-0.5 rounded bg-slate-800 text-slate-400">
+              <span className="text-[10px] px-2 py-0.5 rounded bg-[#202023] border border-[#27272A] text-[#A1A1AA]">
                 {apiMode === "live"
-                  ? "Live Reason Codes"
-                  : "Mock Fixtures • Sub-25ms Target"}
+                  ? "Live Mode"
+                  : "Simulation Mode"}
               </span>
             </div>
 
@@ -301,17 +301,17 @@ export default function DashboardPage() {
               ]).map((item) => (
                 <div
                   key={item.code}
-                  className="p-3 rounded-lg bg-[#080D18] border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                  className="p-3 rounded-lg bg-[#111113] border border-[#27272A] flex flex-col sm:flex-row sm:items-center justify-between gap-2"
                 >
                   <div>
-                    <div className="font-mono text-[#00D4AA] text-[11px]">
+                    <div className="font-mono text-[#FAFAFA] text-[11px]">
                       {item.code}
                     </div>
-                    <div className="text-slate-300 mt-0.5">
+                    <div className="text-[#A1A1AA] mt-0.5">
                       {item.commandCentreText}
                     </div>
                   </div>
-                  <span className="text-[10px] px-2 py-0.5 rounded bg-slate-800 text-slate-400 self-start sm:self-center">
+                  <span className="text-[10px] px-2 py-0.5 rounded bg-[#202023] border border-[#27272A] text-[#71717A] self-start sm:self-center">
                     Reason Signal
                   </span>
                 </div>
@@ -321,26 +321,26 @@ export default function DashboardPage() {
             {(() => {
               const stats = computeLatencyStats(txRows.map((r) => r.latencyMs));
               return (
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-slate-800 text-xs">
-                  <div className="p-2.5 rounded-lg bg-[#080D18] border border-slate-800">
-                    <div className="text-[10px] text-slate-400">Sample Count</div>
-                    <div className="font-mono text-white font-medium">{stats.count}</div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-[#27272A] text-xs">
+                  <div className="p-2.5 rounded-lg bg-[#111113] border border-[#27272A]">
+                    <div className="text-[10px] text-[#71717A]">Sample Count</div>
+                    <div className="font-mono text-[#FAFAFA] font-medium">{stats.count}</div>
                   </div>
-                  <div className="p-2.5 rounded-lg bg-[#080D18] border border-slate-800">
-                    <div className="text-[10px] text-slate-400">Avg Latency</div>
-                    <div className="font-mono text-[#00D4AA] font-medium">
+                  <div className="p-2.5 rounded-lg bg-[#111113] border border-[#27272A]">
+                    <div className="text-[10px] text-[#71717A]">Avg Latency</div>
+                    <div className="font-mono text-[#FAFAFA] font-medium">
                       {stats.avgMs !== null ? `${stats.avgMs} ms` : "Unavailable"}
                     </div>
                   </div>
-                  <div className="p-2.5 rounded-lg bg-[#080D18] border border-slate-800">
-                    <div className="text-[10px] text-slate-400">Median Latency</div>
-                    <div className="font-mono text-white font-medium">
+                  <div className="p-2.5 rounded-lg bg-[#111113] border border-[#27272A]">
+                    <div className="text-[10px] text-[#71717A]">Median Latency</div>
+                    <div className="font-mono text-[#FAFAFA] font-medium">
                       {stats.medianMs !== null ? `${stats.medianMs} ms` : "Unavailable"}
                     </div>
                   </div>
-                  <div className="p-2.5 rounded-lg bg-[#080D18] border border-slate-800">
-                    <div className="text-[10px] text-slate-400">P95 Latency</div>
-                    <div className="font-mono text-[#FFB020] font-medium">
+                  <div className="p-2.5 rounded-lg bg-[#111113] border border-[#27272A]">
+                    <div className="text-[10px] text-[#71717A]">P95 Latency</div>
+                    <div className="font-mono text-[#A1A1AA] font-medium">
                       {stats.p95Ms !== null ? `${stats.p95Ms} ms` : "Unavailable"}
                     </div>
                   </div>

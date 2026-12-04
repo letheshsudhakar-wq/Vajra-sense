@@ -1,14 +1,15 @@
 "use client";
 
 import dynamic from "next/dynamic";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ZoomIn, ZoomOut, Maximize2, RotateCcw } from "lucide-react";
 import { formatInr } from "@/lib/utils";
 import type { RiskTier } from "@/types/api";
 
 const ForceGraph2D = dynamic(() => import("react-force-graph-2d"), {
   ssr: false,
   loading: () => (
-    <div className="h-[360px] flex items-center justify-center text-xs text-slate-400">
+    <div className="h-[380px] flex items-center justify-center text-xs text-slate-400">
       Loading interactive graph canvas...
     </div>
   ),
@@ -40,7 +41,7 @@ export interface GraphLink {
 export const INITIAL_GRAPH_NODES: GraphNode[] = [
   {
     id: "U",
-    label: "Victim U (Origin)",
+    label: "Victim U",
     pprt: "pprt_9f82c1a0...e41b",
     role: "Originating Sender",
     bankNode: "Bank A Switch (Sim)",
@@ -54,7 +55,7 @@ export const INITIAL_GRAPH_NODES: GraphNode[] = [
   },
   {
     id: "A",
-    label: "Mule A (Hop 1)",
+    label: "Mule A",
     pprt: "pprt_5e11a8b2...91d0",
     role: "First-Hop Collector",
     bankNode: "Bank B Switch (Sim)",
@@ -68,7 +69,7 @@ export const INITIAL_GRAPH_NODES: GraphNode[] = [
   },
   {
     id: "B",
-    label: "Mule B (Hop 2)",
+    label: "Mule B",
     pprt: "pprt_3a71b0e4...8c20",
     role: "High-Velocity Layering",
     bankNode: "Bank C Switch (Sim)",
@@ -82,7 +83,7 @@ export const INITIAL_GRAPH_NODES: GraphNode[] = [
   },
   {
     id: "C",
-    label: "Cash-out C (Hop 3)",
+    label: "Cash-out C",
     pprt: "pprt_7c12d9a1...0f92",
     role: "3-Hop Layering Exit",
     bankNode: "Bank D Switch (Sim)",
@@ -96,7 +97,7 @@ export const INITIAL_GRAPH_NODES: GraphNode[] = [
   },
   {
     id: "M1",
-    label: "Merchant V (Baseline)",
+    label: "Merchant V",
     pprt: "pprt_1b04e2c9...44aa",
     role: "Verified Retail Node",
     bankNode: "Bank A Switch (Sim)",
@@ -141,6 +142,17 @@ export const INITIAL_GRAPH_LINKS: GraphLink[] = [
   },
 ];
 
+const DEMO_POSITIONS: Record<string, { fx: number; fy: number; shortId: string; hopText: string }> = {
+  U: { fx: -210, fy: -35, shortId: "U", hopText: "Origin" },
+  A: { fx: -70, fy: -35, shortId: "A", hopText: "Hop 1" },
+  B: { fx: 70, fy: -35, shortId: "B", hopText: "Hop 2" },
+  C: { fx: 210, fy: -35, shortId: "C", hopText: "Hop 3" },
+  M1: { fx: -140, fy: 95, shortId: "V", hopText: "Baseline" },
+};
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type ForceGraphRef = any;
+
 export function MuleNetwork({
   nodes,
   links,
@@ -151,25 +163,73 @@ export function MuleNetwork({
   activeHighlightStep: number | null;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
-  const [width, setWidth] = useState(580);
+  const fgRef = useRef<ForceGraphRef>(null);
+  const [width, setWidth] = useState(640);
   const [selectedNode, setSelectedNode] = useState<GraphNode>(nodes[2] || nodes[0]);
+
+  const isDemoTopology = useMemo(
+    () => nodes.every((n) => n.id in DEMO_POSITIONS),
+    [nodes]
+  );
+
+  const graphData = useMemo(
+    () => ({
+      nodes: nodes.map((n) => {
+        const demoPos = DEMO_POSITIONS[n.id];
+        return isDemoTopology && demoPos
+          ? { ...n, fx: demoPos.fx, fy: demoPos.fy }
+          : { ...n };
+      }),
+      links: links.map((l) => ({ ...l })),
+    }),
+    [nodes, links, isDemoTopology]
+  );
+
+  const fitGraph = useCallback(() => {
+    if (!fgRef.current) return;
+    fgRef.current.zoomToFit(320, 52);
+  }, []);
 
   useEffect(() => {
     const updateSize = () => {
       if (containerRef.current) {
         setWidth(Math.max(280, containerRef.current.clientWidth));
+        setTimeout(() => fitGraph(), 80);
       }
     };
     updateSize();
     window.addEventListener("resize", updateSize);
     return () => window.removeEventListener("resize", updateSize);
-  }, []);
+  }, [fitGraph]);
+
+  useEffect(() => {
+    const timer = setTimeout(() => fitGraph(), 120);
+    return () => clearTimeout(timer);
+  }, [graphData, fitGraph]);
 
   const getNodeColor = (tier: RiskTier) => {
-    if (tier === "HIGH") return "#FF4757";
-    if (tier === "MEDIUM") return "#FFB020";
-    if (tier === "UNKNOWN") return "#94A3B8";
-    return "#00D4AA";
+    if (tier === "HIGH") return "#EF4444";
+    if (tier === "MEDIUM") return "#F59E0B";
+    if (tier === "UNKNOWN") return "#71717A";
+    return "#22C55E";
+  };
+
+  const handleZoomIn = () => {
+    if (!fgRef.current) return;
+    const current = fgRef.current.zoom();
+    fgRef.current.zoom(Math.min(3, current * 1.25), 220);
+  };
+
+  const handleZoomOut = () => {
+    if (!fgRef.current) return;
+    const current = fgRef.current.zoom();
+    fgRef.current.zoom(Math.max(0.5, current * 0.8), 220);
+  };
+
+  const handleResetView = () => {
+    if (!fgRef.current) return;
+    fgRef.current.centerAt(0, 15, 250);
+    setTimeout(() => fitGraph(), 260);
   };
 
   const incomingLinks = links.filter((l) => l.target === selectedNode.id);
@@ -181,42 +241,93 @@ export function MuleNetwork({
     <div className="grid grid-cols-1 xl:grid-cols-3 gap-4">
       <div
         ref={containerRef}
-        className="xl:col-span-2 rounded-xl bg-[#111C2E] border border-slate-800 overflow-hidden"
+        className="xl:col-span-2 rounded-xl bg-[#18181B] border border-[#27272A] overflow-hidden"
       >
-        <div className="px-4 py-3 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
+        <div className="px-4 py-3 border-b border-[#27272A] flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h3 className="text-sm font-medium text-white">
+            <h3 className="text-sm font-medium text-[#FAFAFA]">
               Pseudonymous Multi-Hop Graph (Victim U → Mule A → Mule B → Cash-out C)
             </h3>
-            <p className="text-xs text-slate-400">
-              Click any node to inspect decayed taint and 15m pass-through velocity placeholders
+            <p className="text-xs text-[#A1A1AA]">
+              Click any node to inspect risk tier, taint decay, and transaction flow
             </p>
           </div>
           <div className="flex items-center gap-3 text-[11px]">
-            <span className="inline-flex items-center gap-1 text-[#00D4AA]">
-              <span className="w-2 h-2 rounded-full bg-[#00D4AA]" /> Low
+            <span className="inline-flex items-center gap-1 text-[#22C55E]">
+              <span className="w-2 h-2 rounded-full bg-[#22C55E]" /> Low
             </span>
-            <span className="inline-flex items-center gap-1 text-[#FFB020]">
-              <span className="w-2 h-2 rounded-full bg-[#FFB020]" /> Medium
+            <span className="inline-flex items-center gap-1 text-[#F59E0B]">
+              <span className="w-2 h-2 rounded-full bg-[#F59E0B]" /> Medium
             </span>
-            <span className="inline-flex items-center gap-1 text-[#FF4757]">
-              <span className="w-2 h-2 rounded-full bg-[#FF4757]" /> High
+            <span className="inline-flex items-center gap-1 text-[#EF4444]">
+              <span className="w-2 h-2 rounded-full bg-[#EF4444]" /> High
+            </span>
+            <span className="inline-flex items-center gap-1 text-[#71717A]">
+              <span className="w-2 h-2 rounded-full bg-[#71717A]" /> Unknown
             </span>
           </div>
         </div>
 
-        <div className="bg-[#080D18] relative">
+        <div
+          className="bg-[#09090B] relative"
+          style={{
+            backgroundImage:
+              "radial-gradient(rgba(161, 161, 170, 0.14) 1px, transparent 1px)",
+            backgroundSize: "18px 18px",
+          }}
+        >
+          {/* Graph Controls */}
+          <div className="absolute top-3 right-3 z-10 flex items-center gap-1 bg-[#18181B]/95 border border-[#27272A] rounded-lg p-1">
+            <button
+              type="button"
+              onClick={handleZoomIn}
+              title="Zoom in"
+              aria-label="Zoom in"
+              className="p-1.5 rounded hover:bg-slate-800 text-slate-300 hover:text-white cursor-pointer"
+            >
+              <ZoomIn className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={handleZoomOut}
+              title="Zoom out"
+              aria-label="Zoom out"
+              className="p-1.5 rounded hover:bg-slate-800 text-slate-300 hover:text-white cursor-pointer"
+            >
+              <ZoomOut className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={fitGraph}
+              title="Fit to view"
+              aria-label="Fit to view"
+              className="p-1.5 rounded hover:bg-slate-800 text-slate-300 hover:text-white cursor-pointer"
+            >
+              <Maximize2 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={handleResetView}
+              title="Reset graph view"
+              aria-label="Reset graph view"
+              className="p-1.5 rounded hover:bg-slate-800 text-slate-300 hover:text-white cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
           <ForceGraph2D
+            ref={fgRef}
             width={width}
-            height={360}
-            graphData={{
-              nodes: nodes.map((n) => ({ ...n })),
-              links: links.map((l) => ({ ...l })),
-            }}
-            backgroundColor="#080D18"
-            nodeRelSize={6}
-            linkDirectionalArrowLength={6}
-            linkDirectionalArrowRelPos={1}
+            height={380}
+            graphData={graphData}
+            backgroundColor="rgba(0,0,0,0)"
+            minZoom={0.5}
+            maxZoom={3}
+            cooldownTicks={isDemoTopology ? 0 : 80}
+            nodeRelSize={14}
+            linkDirectionalArrowLength={7}
+            linkDirectionalArrowRelPos={0.86}
             linkDirectionalParticles={(link) =>
               (link as GraphLink).isMuleEdge ? 3 : 1
             }
@@ -224,33 +335,103 @@ export function MuleNetwork({
             linkDirectionalParticleColor={(link) =>
               (link as GraphLink).isMuleEdge ? "#FF4757" : "#00D4AA"
             }
+            linkWidth={(link) => ((link as GraphLink).isMuleEdge ? 2.2 : 1.4)}
             linkColor={(link) =>
-              (link as GraphLink).isMuleEdge ? "rgba(255,71,87,0.55)" : "rgba(0,212,170,0.45)"
+              (link as GraphLink).isMuleEdge
+                ? "rgba(255, 71, 87, 0.65)"
+                : "rgba(0, 212, 170, 0.45)"
             }
-            nodeCanvasObject={(nodeObj, ctx, globalScale) => {
+            linkCanvasObjectMode={() => "after"}
+            linkCanvasObject={(linkObj, ctx) => {
+              const link = linkObj as unknown as {
+                source: { x?: number; y?: number };
+                target: { x?: number; y?: number };
+                amount?: number;
+                isMuleEdge?: boolean;
+              };
+              if (
+                typeof link.source?.x !== "number" ||
+                typeof link.source?.y !== "number" ||
+                typeof link.target?.x !== "number" ||
+                typeof link.target?.y !== "number" ||
+                typeof link.amount !== "number"
+              ) {
+                return;
+              }
+              const midX = (link.source.x + link.target.x) / 2;
+              const midY = (link.source.y + link.target.y) / 2 - 9;
+              const text = `₹${formatInr(link.amount)}`;
+
+              ctx.save();
+              ctx.font = "600 9px sans-serif";
+              const textW = ctx.measureText(text).width;
+              ctx.fillStyle = "rgba(8, 13, 24, 0.88)";
+              ctx.fillRect(midX - textW / 2 - 4, midY - 7, textW + 8, 13);
+              ctx.textAlign = "center";
+              ctx.textBaseline = "middle";
+              ctx.fillStyle = link.isMuleEdge ? "#FCA5A5" : "#6EE7B7";
+              ctx.fillText(text, midX, midY);
+              ctx.restore();
+            }}
+            nodeCanvasObject={(nodeObj, ctx) => {
               const node = nodeObj as GraphNode & { x?: number; y?: number };
               const x = node.x ?? 0;
               const y = node.y ?? 0;
-              const radius = node.id === selectedNode.id ? 9 : 7;
+              const radius = 15;
               const color = getNodeColor(node.riskTier);
+              const isSelected = node.id === selectedNode.id;
+              const demoMeta = DEMO_POSITIONS[node.id];
+              const shortId = demoMeta?.shortId ?? node.id.slice(0, 2).toUpperCase();
+              const hopText =
+                demoMeta?.hopText ??
+                (node.hopsToFlagged !== null ? `Hop ${node.hopsToFlagged}` : "Node");
 
+              ctx.save();
+
+              // Subtle outer glow
+              ctx.shadowColor = color;
+              ctx.shadowBlur = isSelected ? 16 : 8;
+
+              // Node circle fill
               ctx.beginPath();
               ctx.arc(x, y, radius, 0, 2 * Math.PI, false);
-              ctx.fillStyle = color;
+              ctx.fillStyle = "#111C2E";
               ctx.fill();
 
-              if (node.id === selectedNode.id) {
-                ctx.lineWidth = 2;
-                ctx.strokeStyle = "#FFFFFF";
+              // Risk-colored border
+              ctx.shadowBlur = 0;
+              ctx.lineWidth = 2.2;
+              ctx.strokeStyle = color;
+              ctx.stroke();
+
+              // Selected outer ring
+              if (isSelected) {
+                ctx.beginPath();
+                ctx.arc(x, y, radius + 4.5, 0, 2 * Math.PI, false);
+                ctx.lineWidth = 1.6;
+                ctx.strokeStyle = color;
                 ctx.stroke();
               }
 
-              const fontSize = Math.max(10, 12 / globalScale);
-              ctx.font = `${fontSize}px sans-serif`;
+              // Short identifier inside node
+              ctx.font = "700 11px sans-serif";
               ctx.textAlign = "center";
+              ctx.textBaseline = "middle";
+              ctx.fillStyle = "#F8FAFC";
+              ctx.fillText(shortId, x, y);
+
+              // Node name below circle
+              ctx.font = "600 10px sans-serif";
               ctx.textBaseline = "top";
               ctx.fillStyle = "#E2E8F0";
-              ctx.fillText(node.label, x, y + radius + 3);
+              ctx.fillText(node.label, x, y + radius + 6);
+
+              // Hop label below node name
+              ctx.font = "500 8.5px sans-serif";
+              ctx.fillStyle = "#94A3B8";
+              ctx.fillText(hopText, x, y + radius + 19);
+
+              ctx.restore();
             }}
             onNodeClick={(nodeObj) => {
               const found = nodes.find((n) => n.id === (nodeObj as GraphNode).id);
@@ -267,7 +448,7 @@ export function MuleNetwork({
       </div>
 
       {/* Selected Node Inspector */}
-      <div className="rounded-xl bg-[#111C2E] border border-slate-800 p-4 flex flex-col justify-between">
+      <div className="rounded-xl bg-[#18181B] border border-[#27272A] p-4 flex flex-col justify-between">
         <div className="space-y-4">
           <div className="flex items-center justify-between">
             <span className="text-xs font-medium uppercase tracking-wider text-slate-400">
@@ -279,7 +460,9 @@ export function MuleNetwork({
                   ? "bg-[#FF4757]/15 text-[#FF4757]"
                   : selectedNode.riskTier === "MEDIUM"
                     ? "bg-[#FFB020]/15 text-[#FFB020]"
-                    : "bg-[#00D4AA]/15 text-[#00D4AA]"
+                    : selectedNode.riskTier === "UNKNOWN"
+                      ? "bg-slate-700/40 text-slate-300"
+                      : "bg-[#00D4AA]/15 text-[#00D4AA]"
               }`}
             >
               {selectedNode.riskTier}
@@ -291,7 +474,7 @@ export function MuleNetwork({
               {selectedNode.label}
             </div>
             <div className="text-xs text-slate-400 mt-0.5">
-              {selectedNode.role} • {selectedNode.bankNode}
+              {selectedNode.role} • {selectedNode.bankNode ?? "Unavailable"}
             </div>
           </div>
 
@@ -386,7 +569,9 @@ export function MuleNetwork({
         </div>
 
         <div className="mt-4 pt-3 border-t border-slate-800 text-[10px] text-slate-400">
-          Phase 1 mock graph fixture. Live Redis multi-hop state binds in Phase 2.
+          {isDemoTopology
+            ? "Simulated demo topology. Live Redis multi-hop state binds in live mode."
+            : "Live pseudonymous network topology."}
         </div>
       </div>
     </div>
