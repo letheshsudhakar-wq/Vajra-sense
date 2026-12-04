@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import random
 import time
 import uuid
 from collections import deque
@@ -741,24 +742,62 @@ class DpipNotifyBankResponse(BaseModel):
     timestamp_utc: str
 
 
+class SimulateScenarioRequest(BaseModel):
+    tier: Literal["LOW", "MEDIUM", "HIGH", "RANDOM"] = "RANDOM"
+
+
+class SimulateScenarioResponse(BaseModel):
+    status: str = "simulated"
+    requested_tier: str
+    actual_tier: Literal["LOW", "MEDIUM", "HIGH"]
+    payee_pprt: str
+    risk_score: float
+    risk_tier: Literal["LOW", "MEDIUM", "HIGH", "UNKNOWN"]
+    cooling_off_seconds: int
+    safe_amount_cap: Optional[float] = None
+    intervention_mode: str
+    reason_codes: list[str]
+    tx_ids: list[str]
+
+
 _HOME_BANK_POOL: list[tuple[str, str]] = [
     ("SBI", "SBIN0001234"),
     ("ICICI", "ICIC0000412"),
     ("HDFC", "HDFC0000891"),
     ("AXIS", "UTIB0000406"),
+    ("YESBANK", "YESB0000108"),
 ]
+
+_VPA_HANDLE_TO_BANK: dict[str, tuple[str, str]] = {
+    "oksbi": ("SBI", "SBIN0001234"),
+    "okicici": ("ICICI", "ICIC0000412"),
+    "okhdfc": ("HDFC", "HDFC0000891"),
+    "okhdfcbank": ("HDFC", "HDFC0000891"),
+    "ybl": ("YESBANK", "YESB0000108"),
+    "okaxis": ("AXIS", "UTIB0000406"),
+}
 
 
 def _resolve_home_bank(
     node_id: str,
     bank_id: Optional[str] = None,
     branch_ifsc: Optional[str] = None,
+    raw_identifier: Optional[str] = None,
 ) -> tuple[str, str]:
+    handle_bank: Optional[str] = None
+    handle_ifsc: Optional[str] = None
+    if raw_identifier and "@" in raw_identifier:
+        handle = raw_identifier.strip().lower().split("@", 1)[1]
+        if handle in _VPA_HANDLE_TO_BANK:
+            handle_bank, handle_ifsc = _VPA_HANDLE_TO_BANK[handle]
+
     idx = int(hashlib.sha256(node_id.encode("utf-8")).hexdigest()[:8], 16) % len(_HOME_BANK_POOL)
     default_bank, default_ifsc = _HOME_BANK_POOL[idx]
-    resolved_bank = (bank_id or default_bank).strip().upper()
+    resolved_bank = (bank_id or handle_bank or default_bank).strip().upper()
     if branch_ifsc and branch_ifsc.strip():
         resolved_ifsc = branch_ifsc.strip().upper()
+    elif handle_ifsc and not bank_id:
+        resolved_ifsc = handle_ifsc
     else:
         bank_map = {b: ifsc for b, ifsc in _HOME_BANK_POOL}
         resolved_ifsc = bank_map.get(resolved_bank, default_ifsc)
@@ -768,6 +807,52 @@ def _resolve_home_bank(
 def _mask_ifsc(ifsc: str) -> str:
     cleaned = ifsc.strip().upper()
     return f"{cleaned[:4]}****{cleaned[-4:]}" if len(cleaned) >= 8 else cleaned
+
+
+def _derive_pprt_telemetry(pprt: str, raw_target: str, amount: float) -> dict[str, Any]:
+    """
+    Derive deterministic, reproducible pseudo-bank telemetry from a 128-char hex PPRT
+    so unseen accounts are scored natively by LightGBM rather than a flat constant.
+    """
+    is_hex_pprt = len(pprt) == 128 and all(c in "0123456789abcdefABCDEF" for c in pprt)
+    raw = bytes.fromhex(pprt) if is_hex_pprt else hashlib.sha512(pprt.encode("utf-8")).digest()
+
+    tenure_days = float(12 + (int.from_bytes(raw[0:2], "big") % 1189))
+    baseline_avg_amount = float(300 + (int.from_bytes(raw[2:4], "big") % 4700))
+    counterparty_diversity = float(2 + (raw[4] % 48))
+    passthrough_ratio = round(0.18 + (raw[5] / 255.0) * 0.80, 4)
+    tx_velocity_per_hour = round(1.5 + (raw[6] / 255.0) * 38.5, 2)
+
+    inflow_selector = raw[7]
+    if inflow_selector >= 180:
+        inflow_bucket = "high"
+        inflow_15m = float(20000 + (int.from_bytes(raw[11:13], "big") % 25000))
+    elif inflow_selector >= 90:
+        inflow_bucket = "medium"
+        inflow_15m = float(4000 + (int.from_bytes(raw[11:13], "big") % 14000))
+    else:
+        inflow_bucket = "low"
+        inflow_15m = float(400 + (int.from_bytes(raw[11:13], "big") % 2600))
+
+    synthetic_tx_count = 4 + (raw[8] % 220)
+    round_amount_ratio = 1.0 if (amount > 0 and amount % 500 == 0) else round((raw[9] / 255.0) * 0.7, 4)
+    night_tx_ratio = round((raw[10] / 255.0) * 0.6, 4)
+    bank_id, branch_ifsc = _resolve_home_bank(pprt, raw_identifier=raw_target)
+
+    return {
+        "tenure_days": tenure_days,
+        "baseline_avg_amount": baseline_avg_amount,
+        "counterparty_diversity": counterparty_diversity,
+        "passthrough_ratio": passthrough_ratio,
+        "tx_velocity_per_hour": tx_velocity_per_hour,
+        "inflow_bucket": inflow_bucket,
+        "inflow_15m": inflow_15m,
+        "total_tx_count": float(synthetic_tx_count),
+        "round_amount_ratio": round_amount_ratio,
+        "night_tx_ratio": night_tx_ratio,
+        "bank_id": bank_id,
+        "branch_ifsc": branch_ifsc,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1140,8 +1225,8 @@ async def tx_ingest(payload: TxIngestRequest) -> TxIngestResponse:
         else datetime.now(timezone.utc).isoformat()
     )
 
-    src_bank, src_ifsc = _resolve_home_bank(src)
-    dst_bank, dst_ifsc = _resolve_home_bank(dst)
+    src_bank, src_ifsc = _resolve_home_bank(src, raw_identifier=raw_src)
+    dst_bank, dst_ifsc = _resolve_home_bank(dst, raw_identifier=raw_dst)
 
     pipe = r.pipeline()
     pipe.sadd(_out_edges_key(src), dst)
@@ -1293,16 +1378,30 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
     inflow_15m = max(target_state["inflow_15m"], token_state["inflow_15m"])
     outflow_15m = max(target_state["outflow_15m"], token_state["outflow_15m"])
     tx_count = max(target_state["tx_count"], token_state["tx_count"])
-    passthrough_ratio_15m = round(outflow_15m / inflow_15m, 4) if inflow_15m > 0 else 0.0
+    is_unseen_payee = tx_count == 0 and trust_shield < 0.8
+    pprt_telemetry = _derive_pprt_telemetry(dst_pprt, raw_target, payload.amount) if is_unseen_payee else None
 
-    # Assemble 11-feature vector from payee Redis state + incoming transaction context
-    tx_velocity_per_hour = (
-        primary_state["tx_velocity_per_hour"]
-        if primary_state["tx_velocity_per_hour"] is not None
-        else (float(tx_count) * 4.0 if inflow_15m > 0 else float(tx_count))
-    )
+    if is_unseen_payee and pprt_telemetry is not None:
+        passthrough_ratio_15m = float(pprt_telemetry["passthrough_ratio"])
+        effective_inflow_15m = float(pprt_telemetry["inflow_15m"])
+        inflow_bucket = str(pprt_telemetry["inflow_bucket"])
+    else:
+        passthrough_ratio_15m = round(outflow_15m / inflow_15m, 4) if inflow_15m > 0 else 0.0
+        effective_inflow_15m = inflow_15m
+        inflow_bucket = "high" if inflow_15m >= 20000 else ("medium" if inflow_15m >= 4000 else "low")
+
+    # Assemble 11-feature vector from Redis node state (or deterministic PPRT telemetry for unseen payees)
+    if primary_state["tx_velocity_per_hour"] is not None:
+        tx_velocity_per_hour = primary_state["tx_velocity_per_hour"]
+    elif pprt_telemetry is not None:
+        tx_velocity_per_hour = float(pprt_telemetry["tx_velocity_per_hour"])
+    else:
+        tx_velocity_per_hour = float(tx_count) * 4.0 if inflow_15m > 0 else float(tx_count)
+
     if primary_state["round_amount_ratio"] is not None:
         round_amount_ratio = primary_state["round_amount_ratio"]
+    elif pprt_telemetry is not None:
+        round_amount_ratio = float(pprt_telemetry["round_amount_ratio"])
     elif payload.amount > 0 and payload.amount % 500 == 0:
         round_amount_ratio = 1.0
     elif payload.amount > 0 and payload.amount % 100 == 0:
@@ -1312,6 +1411,8 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
 
     if primary_state["night_tx_ratio"] is not None:
         night_tx_ratio = primary_state["night_tx_ratio"]
+    elif pprt_telemetry is not None:
+        night_tx_ratio = float(pprt_telemetry["night_tx_ratio"])
     else:
         dt = (
             datetime.fromtimestamp(payload.ts, tz=timezone.utc)
@@ -1325,12 +1426,16 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
     counterparty_diversity = (
         primary_state["counterparty_diversity"]
         if primary_state["counterparty_diversity"] is not None
-        else float(in_degree + out_degree)
+        else (float(pprt_telemetry["counterparty_diversity"]) if pprt_telemetry is not None else float(in_degree + out_degree))
     )
     tenure_days = (
         primary_state["tenure_days"]
         if primary_state["tenure_days"] is not None
-        else (365.0 if trust_shield >= 0.8 else (7.0 if taint_score > 0 else 180.0))
+        else (
+            365.0
+            if trust_shield >= 0.8
+            else (float(pprt_telemetry["tenure_days"]) if pprt_telemetry is not None else (7.0 if taint_score > 0 else 180.0))
+        )
     )
     is_merchant_acct = (
         primary_state["is_merchant_acct"]
@@ -1340,12 +1445,15 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
     avg_tx_amount = (
         inflow_15m / max(tx_count, 1)
         if inflow_15m > 0 and tx_count > 0
-        else float(payload.amount)
+        else (float(pprt_telemetry["baseline_avg_amount"]) if pprt_telemetry is not None else float(payload.amount))
     )
+    ml_total_tx_count = float(pprt_telemetry["total_tx_count"]) if pprt_telemetry is not None else float(tx_count)
     mulehunter_flag = target_state["mulehunter_flag"] or token_state["mulehunter_flag"]
     device_account_count = max(target_state["device_account_count"], token_state["device_account_count"])
     if primary_state["baseline_avg_amount"] is not None:
         baseline_avg_amount = primary_state["baseline_avg_amount"]
+    elif pprt_telemetry is not None:
+        baseline_avg_amount = float(pprt_telemetry["baseline_avg_amount"])
     elif inflow_15m > 0 and tx_count > 0:
         baseline_avg_amount = inflow_15m / max(tx_count, 1)
     else:
@@ -1362,7 +1470,7 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
         "tenure_days": float(tenure_days),
         "is_merchant_acct": float(is_merchant_acct),
         "trust_shield_score": float(trust_shield),
-        "total_tx_count": float(tx_count),
+        "total_tx_count": ml_total_tx_count,
         "avg_tx_amount": float(avg_tx_amount),
     }
 
@@ -1373,8 +1481,27 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
             feature_cols = ml_model_bundle["feature_cols"]
             high_threshold = float(ml_model_bundle["high_threshold"])
             vec = np.array([[feature_map.get(col, 0.0) for col in feature_cols]], dtype=float)
-            ml_raw_prob = float(ml_model_bundle["model"].predict_proba(vec)[:, 1][0])
-            ml_risk = round(min(1.0, ml_raw_prob / max(high_threshold, 0.05) * 0.75), 4)
+            model_obj = ml_model_bundle["model"]
+            ml_raw_prob = float(model_obj.predict_proba(vec)[:, 1][0])
+            cal_norm = min(1.0, ml_raw_prob / max(high_threshold, 0.05) * 0.75) if ml_raw_prob > 0 else 0.0
+
+            # Read raw ensemble probabilities from calibrated LightGBM estimators so unseen PPRT
+            # profiles differentiate smoothly even where isotonic calibration floors small values to 0.
+            raw_ensemble_prob = 0.0
+            if hasattr(model_obj, "calibrated_classifiers_") and model_obj.calibrated_classifiers_:
+                raw_ensemble_prob = float(
+                    np.mean(
+                        [
+                            cc.estimator.predict_proba(vec)[:, 1][0]
+                            for cc in model_obj.calibrated_classifiers_
+                        ]
+                    )
+                )
+            if is_unseen_payee:
+                raw_norm = 0.06 + 0.85 * (raw_ensemble_prob / (raw_ensemble_prob + 0.10))
+                ml_risk = round(min(0.96, max(cal_norm, raw_norm)), 4)
+            else:
+                ml_risk = round(cal_norm, 4)
         except Exception as exc:
             logger.warning("ML inference failed (%s); falling back to heuristic scoring.", exc)
             ml_raw_prob = None
@@ -1415,8 +1542,8 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
                 reason_codes.append("MULTI_HOP_TAINT_PROXIMITY")
 
         velocity_risk = 0.0
-        if passthrough_ratio_15m >= 0.7 and (in_degree >= 5 or inflow_15m >= 15000):
-            velocity_risk = 0.35 if in_degree >= 5 else 0.20
+        if passthrough_ratio_15m >= 0.7 and (in_degree >= 5 or effective_inflow_15m >= 15000):
+            velocity_risk = 0.35 if in_degree >= 5 else (0.12 if is_unseen_payee else 0.20)
             reason_codes.append("HIGH_PASSTHROUGH_VELOCITY_15M")
             reasons.append(f"High 15m pass-through ratio ({passthrough_ratio_15m:.2f})")
         elif in_degree >= 3:
@@ -1487,13 +1614,13 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
             ),
         )
         blended_score = max(ml_risk, taint_score)
-        unverified_floor = 0.0
-        if tx_count == 0:
-            unverified_floor = 0.28 if payload.amount >= 5000 else 0.18
+        if is_unseen_payee:
             reason_codes.append("NEW_UNVERIFIED_PAYEE")
-            reasons.append("First-time recipient with no prior verified history")
+            reasons.append(
+                f"First-time recipient profiled via LightGBM ({inflow_bucket} inflow, tenure {int(tenure_days)}d)"
+            )
 
-        base_score = min(1.0, max(blended_score, heuristic_score, unverified_floor))
+        base_score = min(1.0, max(blended_score, heuristic_score))
         combined = round(min(1.0, base_score + context_risk), 4)
 
         if ml_risk > 0.0:
@@ -1912,6 +2039,191 @@ async def demo_reset() -> DemoResetResponse:
             }
             for p in personas
         ],
+    )
+
+
+@app.post("/v1/demo/simulate-scenario", response_model=SimulateScenarioResponse)
+async def simulate_scenario(payload: SimulateScenarioRequest) -> SimulateScenarioResponse:
+    r = _require_redis()
+    chosen_tier: Literal["LOW", "MEDIUM", "HIGH"] = (
+        random.choice(["LOW", "MEDIUM", "HIGH"])
+        if payload.tier == "RANDOM"
+        else payload.tier
+    )
+    tag = uuid.uuid4().hex[:6]
+    now_ts = int(time.time())
+    tx_ids: list[str] = []
+
+    if chosen_tier == "LOW":
+        payer_vpa = f"ravi.{tag}@okicici"
+        payee_vpa = f"freshmart.{tag}@okicici"
+        payee_pprt = _derive_oprf_token(payee_vpa)
+        await r.hset(
+            _node_key(payee_pprt),
+            mapping={
+                "persona": f"Verified Merchant ({tag})",
+                "trust_shield": "0.920000",
+                "taint": "0.000000",
+                "taint_score": "0.000000",
+                "tenure_days": "640.0",
+                "baseline_avg_amount": "520.00",
+                "device_account_count": "1",
+                "is_merchant_acct": "1",
+                "bank_id": "ICICI",
+                "branch_ifsc": "ICIC0000412",
+            },
+        )
+        ing = await tx_ingest(
+            TxIngestRequest(
+                tx_id=f"SIM-LOW-{tag}",
+                sender=payer_vpa,
+                receiver=payee_vpa,
+                amount=480.0,
+                ts=now_ts,
+                tenure_days=640.0,
+                baseline_avg_amount=520.0,
+                device_account_count=1,
+            )
+        )
+        tx_ids.append(ing.tx_id)
+        score_res = await risk_score(
+            RiskScoreRequest(
+                src_pprt=_derive_oprf_token(payer_vpa),
+                dst_pprt=payee_pprt,
+                amount=480.0,
+                ts=now_ts,
+            )
+        )
+    elif chosen_tier == "MEDIUM":
+        u_vpa = f"cust.{tag}@oksbi"
+        a_vpa = f"relay.{tag}@okaxis"
+        b_vpa = f"layer.{tag}@okhdfc"
+        payee_pprt = _derive_oprf_token(b_vpa)
+        ing1 = await tx_ingest(
+            TxIngestRequest(
+                tx_id=f"SIM-MED1-{tag}",
+                sender=u_vpa,
+                receiver=a_vpa,
+                amount=14500.0,
+                ts=now_ts - 180,
+                source_taint=0.68,
+                tenure_days=95.0,
+                baseline_avg_amount=1800.0,
+                device_account_count=2,
+            )
+        )
+        ing2 = await tx_ingest(
+            TxIngestRequest(
+                tx_id=f"SIM-MED2-{tag}",
+                sender=a_vpa,
+                receiver=b_vpa,
+                amount=13800.0,
+                ts=now_ts - 45,
+                tenure_days=45.0,
+                baseline_avg_amount=1900.0,
+                device_account_count=2,
+            )
+        )
+        await r.hset(
+            _node_key(payee_pprt),
+            mapping={
+                "persona": f"Layering Node ({tag})",
+                "outflow_15m": "12900.00",
+                "total_sent": "12900.00",
+                "tx_velocity_per_hour": "24.0",
+                "counterparty_diversity": "14.0",
+                "round_amount_ratio": "0.60",
+                "night_tx_ratio": "0.25",
+                "bank_id": "HDFC",
+                "branch_ifsc": "HDFC0000891",
+            },
+        )
+        tx_ids.extend([ing1.tx_id, ing2.tx_id])
+        score_res = await risk_score(
+            RiskScoreRequest(
+                src_pprt=_derive_oprf_token(f"payer.{tag}@okicici"),
+                dst_pprt=payee_pprt,
+                amount=4200.0,
+                ts=now_ts,
+            )
+        )
+    else:
+        u_vpa = f"victim.{tag}@oksbi"
+        a_vpa = f"mule.a.{tag}@okicici"
+        b_vpa = f"mule.b.{tag}@okhdfc"
+        c_vpa = f"cashout.{tag}@ybl"
+        payee_pprt = _derive_oprf_token(b_vpa)
+        ing1 = await tx_ingest(
+            TxIngestRequest(
+                tx_id=f"SIM-HI1-{tag}",
+                sender=u_vpa,
+                receiver=a_vpa,
+                amount=48500.0,
+                ts=now_ts - 240,
+                is_fraud=True,
+                tenure_days=18.0,
+                device_account_count=3,
+            )
+        )
+        ing2 = await tx_ingest(
+            TxIngestRequest(
+                tx_id=f"SIM-HI2-{tag}",
+                sender=a_vpa,
+                receiver=b_vpa,
+                amount=47000.0,
+                ts=now_ts - 120,
+                tenure_days=16.0,
+                baseline_avg_amount=1200.0,
+                device_account_count=4,
+                mulehunter_flag=True,
+            )
+        )
+        ing3 = await tx_ingest(
+            TxIngestRequest(
+                tx_id=f"SIM-HI3-{tag}",
+                sender=b_vpa,
+                receiver=c_vpa,
+                amount=45000.0,
+                ts=now_ts - 30,
+                tenure_days=12.0,
+                device_account_count=3,
+            )
+        )
+        await r.hset(
+            _node_key(payee_pprt),
+            mapping={
+                "persona": f"High-Velocity Mule ({tag})",
+                "tx_velocity_per_hour": "40.92",
+                "round_amount_ratio": "0.85",
+                "night_tx_ratio": "0.47",
+                "counterparty_diversity": "40.0",
+                "tx_count": "460",
+                "bank_id": "HDFC",
+                "branch_ifsc": "HDFC0000891",
+            },
+        )
+        tx_ids.extend([ing1.tx_id, ing2.tx_id, ing3.tx_id])
+        score_res = await risk_score(
+            RiskScoreRequest(
+                src_pprt=_derive_oprf_token(f"payer.{tag}@oksbi"),
+                dst_pprt=payee_pprt,
+                amount=25000.0,
+                ts=now_ts,
+            )
+        )
+
+    return SimulateScenarioResponse(
+        status="simulated",
+        requested_tier=payload.tier,
+        actual_tier=chosen_tier,
+        payee_pprt=payee_pprt,
+        risk_score=score_res.risk_score,
+        risk_tier=score_res.risk_tier,
+        cooling_off_seconds=score_res.cooling_off_seconds,
+        safe_amount_cap=score_res.safe_amount_cap,
+        intervention_mode=score_res.intervention_mode,
+        reason_codes=score_res.reason_codes,
+        tx_ids=tx_ids,
     )
 
 

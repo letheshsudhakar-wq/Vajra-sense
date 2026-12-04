@@ -163,6 +163,63 @@ const DEMO_POSITIONS: Record<string, { fx: number; fy: number; shortId: string; 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type ForceGraphRef = any;
 
+interface CollidableSimNode {
+  x?: number;
+  y?: number;
+  vx?: number;
+  vy?: number;
+}
+
+/**
+ * Lightweight D3-compatible collision force ensuring nodes stay separated
+ * by at least `radius * 2` without requiring a direct `d3-force` import.
+ */
+function createCollideForce(radius: number) {
+  let simNodes: CollidableSimNode[] = [];
+  const minDist = radius * 2;
+
+  const force = (alpha: number) => {
+    for (let i = 0; i < simNodes.length; i++) {
+      const a = simNodes[i];
+      const ax = a.x ?? 0;
+      const ay = a.y ?? 0;
+      for (let j = i + 1; j < simNodes.length; j++) {
+        const b = simNodes[j];
+        const dx = ax - (b.x ?? 0) || 0.01;
+        const dy = ay - (b.y ?? 0) || 0.01;
+        const dist = Math.hypot(dx, dy);
+        if (dist > 0 && dist < minDist) {
+          const push = ((minDist - dist) / dist) * alpha * 0.55;
+          const px = dx * push;
+          const py = dy * push;
+          a.vx = (a.vx ?? 0) + px;
+          a.vy = (a.vy ?? 0) + py;
+          b.vx = (b.vx ?? 0) - px;
+          b.vy = (b.vy ?? 0) - py;
+        }
+      }
+    }
+  };
+
+  force.initialize = (nodesList: CollidableSimNode[]) => {
+    simNodes = nodesList || [];
+  };
+
+  return force;
+}
+
+function getHopLayer(node: GraphNode, links: GraphLink[]): number {
+  if (typeof node.hopsToFlagged === "number" && Number.isFinite(node.hopsToFlagged)) {
+    return Math.min(3, Math.max(0, Math.round(node.hopsToFlagged)));
+  }
+  if (node.riskTier === "HIGH") return 3;
+  if (node.riskTier === "MEDIUM") return 2;
+  const hasIncoming = links.some((l) => l.target === node.id);
+  const hasOutgoing = links.some((l) => l.source === node.id);
+  if (hasOutgoing && !hasIncoming) return 0;
+  return 1;
+}
+
 export function MuleNetwork({
   nodes,
   links,
@@ -195,18 +252,66 @@ export function MuleNetwork({
     [nodes]
   );
 
-  const graphData = useMemo(
-    () => ({
-      nodes: nodes.map((n) => {
-        const demoPos = DEMO_POSITIONS[n.id];
-        return isDemoTopology && demoPos
-          ? { ...n, fx: demoPos.fx, fy: demoPos.fy }
-          : { ...n };
-      }),
+  const graphData = useMemo(() => {
+    if (isDemoTopology) {
+      return {
+        nodes: nodes.map((n) => {
+          const demoPos = DEMO_POSITIONS[n.id];
+          return demoPos ? { ...n, fx: demoPos.fx, fy: demoPos.fy } : { ...n };
+        }),
+        links: links.map((l) => ({ ...l })),
+      };
+    }
+
+    // Group non-demo nodes into Hop 0..3 columns (left -> right) with circular/vertical spread
+    const layerBuckets = new Map<number, GraphNode[]>();
+    for (const node of nodes) {
+      const layer = getHopLayer(node, links);
+      const bucket = layerBuckets.get(layer) ?? [];
+      bucket.push(node);
+      layerBuckets.set(layer, bucket);
+    }
+
+    const layerAnchorsX = [-240, -80, 80, 240];
+    const positionedNodes = nodes.map((n) => {
+      const layer = getHopLayer(n, links);
+      const bucket = layerBuckets.get(layer) ?? [n];
+      const idx = Math.max(0, bucket.findIndex((item) => item.id === n.id));
+      const count = bucket.length;
+      const baseX = layerAnchorsX[layer] ?? 0;
+      const verticalSpread = 115;
+      const y = (idx - (count - 1) / 2) * verticalSpread;
+      const arcAngle = count > 1 ? ((idx / (count - 1)) - 0.5) * Math.PI * 0.65 : 0;
+      const x = baseX + Math.sin(arcAngle) * 26;
+      return { ...n, x, y };
+    });
+
+    return {
+      nodes: positionedNodes,
       links: links.map((l) => ({ ...l })),
-    }),
-    [nodes, links, isDemoTopology]
-  );
+    };
+  }, [nodes, links, isDemoTopology]);
+
+  useEffect(() => {
+    const configureForces = () => {
+      const fg = fgRef.current;
+      if (!fg || typeof fg.d3Force !== "function") return false;
+      fg.d3Force("charge")?.strength(-420);
+      fg.d3Force("link")?.distance(135);
+      fg.d3Force("collide", createCollideForce(42));
+      if (!isDemoTopology && typeof fg.d3ReheatSimulation === "function") {
+        fg.d3ReheatSimulation();
+      }
+      return true;
+    };
+
+    if (!configureForces()) {
+      const timer = setTimeout(() => {
+        configureForces();
+      }, 90);
+      return () => clearTimeout(timer);
+    }
+  }, [graphData, isDemoTopology]);
 
   const fitGraph = useCallback(() => {
     if (!fgRef.current) return;
@@ -359,9 +464,9 @@ export function MuleNetwork({
             height={380}
             graphData={graphData}
             backgroundColor="rgba(0,0,0,0)"
-            minZoom={0.5}
+            minZoom={0.35}
             maxZoom={3}
-            cooldownTicks={isDemoTopology ? 0 : 80}
+            cooldownTicks={isDemoTopology ? 0 : 120}
             nodeRelSize={14}
             linkDirectionalArrowLength={6}
             linkDirectionalArrowRelPos={0.86}
@@ -420,6 +525,14 @@ export function MuleNetwork({
               const hopText =
                 demoMeta?.hopText ??
                 (node.hopsToFlagged !== null ? `Hop ${node.hopsToFlagged}` : "Node");
+              const compactPprt =
+                demoMeta
+                  ? node.label
+                  : node.id.length > 10
+                  ? `${node.id.slice(0, 4)}...${node.id.slice(-4)}`
+                  : node.id;
+              const compactTier = node.riskTier === "MEDIUM" ? "MED" : node.riskTier;
+              const badgeText = demoMeta ? hopText : `${compactTier} · ${hopText}`;
 
               ctx.save();
 
@@ -455,16 +568,19 @@ export function MuleNetwork({
               ctx.fillStyle = "#F8FAFC";
               ctx.fillText(shortId, x, y);
 
-              // Node name below circle
-              ctx.font = "600 10px sans-serif";
+              // Compact PPRT badge below circle
+              ctx.font = "600 9.5px monospace";
               ctx.textBaseline = "top";
+              const labelW = ctx.measureText(compactPprt).width;
+              ctx.fillStyle = "rgba(8, 13, 24, 0.86)";
+              ctx.fillRect(x - labelW / 2 - 4, y + radius + 4, labelW + 8, 13);
               ctx.fillStyle = "#E2E8F0";
-              ctx.fillText(node.label, x, y + radius + 6);
+              ctx.fillText(compactPprt, x, y + radius + 5.5);
 
-              // Hop label below node name
-              ctx.font = "500 8.5px sans-serif";
-              ctx.fillStyle = "#94A3B8";
-              ctx.fillText(hopText, x, y + radius + 19);
+              // Compact tier + hop badge below PPRT
+              ctx.font = "600 8px sans-serif";
+              ctx.fillStyle = demoMeta ? "#94A3B8" : color;
+              ctx.fillText(badgeText, x, y + radius + 19);
 
               ctx.restore();
             }}
@@ -526,9 +642,11 @@ export function MuleNetwork({
           </div>
 
           <div className="p-3 rounded-lg bg-[#080D18] border border-slate-800 space-y-1.5 text-xs">
-            <div className="flex justify-between">
-              <span className="text-slate-400">Pseudonymous PPRT:</span>
-              <span className="font-mono text-[#00D4AA]">{selectedNode.pprt}</span>
+            <div className="flex justify-between gap-2 items-start">
+              <span className="text-slate-400 shrink-0">Pseudonymous PPRT:</span>
+              <span className="font-mono text-[#00D4AA] break-all text-right max-w-[195px]">
+                {selectedNode.id || selectedNode.pprt}
+              </span>
             </div>
             <div className="flex justify-between">
               <span className="text-slate-400">Bank Affiliation:</span>

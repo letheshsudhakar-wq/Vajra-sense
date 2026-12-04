@@ -1,20 +1,25 @@
 "use client";
 
 import Link from "next/link";
-import { Play, ShieldCheck, Smartphone, RotateCcw, QrCode } from "lucide-react";
+import { Play, ShieldCheck, Smartphone, RotateCcw, QrCode, Shuffle, AlertTriangle, ShieldAlert } from "lucide-react";
 import { QrCodeSvg } from "@/components/shared/QrCodeSvg";
+import type { ScenarioTier } from "@/types/api";
 
 export function DemoControls({
   onSimulateMuleChain,
   onSimulateGenuine,
   onResetDemo,
+  onSimulateScenario,
   isSimulatingChain,
+  isSimulatingScenario = false,
   appUrl,
 }: {
   onSimulateMuleChain: () => void;
   onSimulateGenuine: () => void;
   onResetDemo: () => void;
+  onSimulateScenario?: (tier: ScenarioTier) => void;
   isSimulatingChain: boolean;
+  isSimulatingScenario?: boolean;
   appUrl: string;
 }) {
   return (
@@ -92,6 +97,55 @@ export function DemoControls({
             </p>
           </button>
         </div>
+
+        {onSimulateScenario && (
+          <div className="pt-3 border-t border-[#27272A] space-y-2">
+            <div className="flex items-center justify-between text-[11px] text-[#A1A1AA]">
+              <span>1-Click ML Telemetry Scenario Replay (POST /v1/demo/simulate-scenario)</span>
+              {isSimulatingScenario && (
+                <span className="text-[#00D4AA] font-mono">Scoring &amp; ingesting...</span>
+              )}
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              <button
+                type="button"
+                disabled={isSimulatingScenario}
+                onClick={() => onSimulateScenario("LOW")}
+                className="px-3 py-2 rounded-lg bg-[#111113] border border-[#22C55E]/40 hover:border-[#22C55E] text-xs font-semibold text-[#22C55E] flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <ShieldCheck className="w-3.5 h-3.5" />
+                <span>Simulate Low</span>
+              </button>
+              <button
+                type="button"
+                disabled={isSimulatingScenario}
+                onClick={() => onSimulateScenario("MEDIUM")}
+                className="px-3 py-2 rounded-lg bg-[#111113] border border-[#F59E0B]/40 hover:border-[#F59E0B] text-xs font-semibold text-[#F59E0B] flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <AlertTriangle className="w-3.5 h-3.5" />
+                <span>Simulate Medium</span>
+              </button>
+              <button
+                type="button"
+                disabled={isSimulatingScenario}
+                onClick={() => onSimulateScenario("HIGH")}
+                className="px-3 py-2 rounded-lg bg-[#111113] border border-[#EF4444]/40 hover:border-[#EF4444] text-xs font-semibold text-[#EF4444] flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <ShieldAlert className="w-3.5 h-3.5" />
+                <span>Simulate High</span>
+              </button>
+              <button
+                type="button"
+                disabled={isSimulatingScenario}
+                onClick={() => onSimulateScenario("RANDOM")}
+                className="px-3 py-2 rounded-lg bg-[#111113] border border-[#00D4AA]/40 hover:border-[#00D4AA] text-xs font-semibold text-[#00D4AA] flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <Shuffle className="w-3.5 h-3.5" />
+                <span>Simulate Random Case</span>
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Judge Access QR */}

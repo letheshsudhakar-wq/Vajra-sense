@@ -139,6 +139,26 @@ export interface GraphSnapshotResponse {
   edges: GraphSnapshotEdge[];
 }
 
+export type ScenarioTier = "LOW" | "MEDIUM" | "HIGH" | "RANDOM";
+
+export interface SimulateScenarioRequest {
+  tier: ScenarioTier;
+}
+
+export interface SimulateScenarioResponse {
+  status: string;
+  requested_tier: string;
+  actual_tier: "LOW" | "MEDIUM" | "HIGH";
+  payee_pprt: string;
+  risk_score: number;
+  risk_tier: RiskTier;
+  cooling_off_seconds: number;
+  safe_amount_cap?: number | null;
+  intervention_mode: string;
+  reason_codes: string[];
+  tx_ids: string[];
+}
+
 export interface ApiErrorDetail {
   message: string;
   status?: number;

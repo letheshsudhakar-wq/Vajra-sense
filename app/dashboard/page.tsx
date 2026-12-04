@@ -2,7 +2,8 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { Building2, BrainCircuit, Lock } from "lucide-react";
-import { fetchGraphSnapshot, getApiMode } from "@/lib/api";
+import { fetchGraphSnapshot, getApiMode, simulateScenario } from "@/lib/api";
+import type { ScenarioTier } from "@/types/api";
 import { INITIAL_AUDIT_LOGS } from "@/lib/mock-data";
 import { explainReasonCodes } from "@/lib/explainability";
 import { computeLatencyStats } from "@/lib/telemetry";
@@ -524,6 +525,76 @@ export default function DashboardPage() {
     });
   };
 
+  const [isSimulatingChain, setIsSimulatingChain] = useState(false);
+  const [isSimulatingScenario, setIsSimulatingScenario] = useState(false);
+
+  const handleSimulateScenario = async (tier: ScenarioTier) => {
+    if (isSimulatingScenario) return;
+    setIsSimulatingScenario(true);
+    try {
+      const res = await simulateScenario(tier, apiMode);
+      const shortPprt =
+        res.payee_pprt.length > 14
+          ? `${res.payee_pprt.slice(0, 6)}...${res.payee_pprt.slice(-4)}`
+          : res.payee_pprt;
+
+      setMetrics((prev) => ({
+        ...prev,
+        riskChecks: prev.riskChecks + 1,
+        highRiskInterventions:
+          res.risk_tier === "HIGH"
+            ? prev.highRiskInterventions + 1
+            : prev.highRiskInterventions,
+        mediumRiskAlerts:
+          res.risk_tier === "MEDIUM"
+            ? prev.mediumRiskAlerts + 1
+            : prev.mediumRiskAlerts,
+        completedPayments:
+          res.risk_tier === "LOW"
+            ? prev.completedPayments + 1
+            : prev.completedPayments,
+      }));
+
+      if (apiMode === "live") {
+        await hydrateLiveGraph();
+      } else {
+        const txId = res.tx_ids[0] || `SIM-${Date.now().toString().slice(-6)}`;
+        setTxRows((prev) => [
+          {
+            id: `scen-${Date.now()}`,
+            txId,
+            srcPprt: "pprt_sim_payer",
+            dstPprt: shortPprt,
+            amount: res.actual_tier === "HIGH" ? 42500 : res.actual_tier === "MEDIUM" ? 8500 : 480,
+            tier: res.risk_tier,
+            latencyMs: 12.1,
+            status:
+              res.risk_tier === "HIGH"
+                ? "BLOCKED"
+                : res.risk_tier === "MEDIUM"
+                ? "COOLING_OFF"
+                : "COMPLETED",
+            timeLabel: new Date().toTimeString().slice(0, 8),
+            isMock: true,
+          },
+          ...prev,
+        ]);
+      }
+
+      appendMockLog({
+        eventType: "RISK_SCORE",
+        pprtSnippet: shortPprt,
+        detail: `Scenario ${res.actual_tier} (${Math.round(res.risk_score * 100)}/100) • ${res.intervention_mode}`,
+        latencyMs: 12.1,
+        tier: res.risk_tier,
+      });
+    } catch {
+      // Keep dashboard responsive even if backend wakes up slowly
+    } finally {
+      setIsSimulatingScenario(false);
+    }
+  };
+
   const handleResetDemo = () => {
     setMetrics(INITIAL_METRICS);
     setTxRows(INITIAL_TX_ROWS);
@@ -561,7 +632,39 @@ export default function DashboardPage() {
               Cross-bank mule detection and pre-PIN risk intelligence
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={isSimulatingScenario}
+              onClick={() => handleSimulateScenario("LOW")}
+              className="px-2.5 py-1 rounded-md bg-[#18181B] border border-[#22C55E]/40 hover:border-[#22C55E] text-[11px] font-medium text-[#22C55E] transition-colors cursor-pointer disabled:opacity-50"
+            >
+              Simulate Low
+            </button>
+            <button
+              type="button"
+              disabled={isSimulatingScenario}
+              onClick={() => handleSimulateScenario("MEDIUM")}
+              className="px-2.5 py-1 rounded-md bg-[#18181B] border border-[#F59E0B]/40 hover:border-[#F59E0B] text-[11px] font-medium text-[#F59E0B] transition-colors cursor-pointer disabled:opacity-50"
+            >
+              Simulate Medium
+            </button>
+            <button
+              type="button"
+              disabled={isSimulatingScenario}
+              onClick={() => handleSimulateScenario("HIGH")}
+              className="px-2.5 py-1 rounded-md bg-[#18181B] border border-[#EF4444]/40 hover:border-[#EF4444] text-[11px] font-medium text-[#EF4444] transition-colors cursor-pointer disabled:opacity-50"
+            >
+              Simulate High
+            </button>
+            <button
+              type="button"
+              disabled={isSimulatingScenario}
+              onClick={() => handleSimulateScenario("RANDOM")}
+              className="px-2.5 py-1 rounded-md bg-[#18181B] border border-[#00D4AA]/40 hover:border-[#00D4AA] text-[11px] font-medium text-[#00D4AA] transition-colors cursor-pointer disabled:opacity-50"
+            >
+              Simulate Random Case
+            </button>
             <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-[#18181B] border border-[#27272A] text-xs text-[#A1A1AA]">
               <Lock className="w-3.5 h-3.5 text-[#71717A]" />
               Pseudonymous Risk Processing
@@ -789,7 +892,9 @@ export default function DashboardPage() {
             onSimulateMuleChain={handleSimulateMuleChain}
             onSimulateGenuine={handleSimulateGenuine}
             onResetDemo={handleResetDemo}
+            onSimulateScenario={handleSimulateScenario}
             isSimulatingChain={isSimulatingChain}
+            isSimulatingScenario={isSimulatingScenario}
             appUrl={appUrl}
           />
         )}

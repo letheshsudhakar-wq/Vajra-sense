@@ -9,6 +9,9 @@ import type {
   OprfEvaluateResponse,
   RiskScoreRequest,
   RiskScoreResponse,
+  ScenarioTier,
+  SimulateScenarioRequest,
+  SimulateScenarioResponse,
   TxIngestRequest,
   TxIngestResponse,
 } from "@/types/api";
@@ -102,6 +105,68 @@ export async function notifyHomeBank(
     masked_branch_ifsc: `${ifsc.slice(0, 4)}****${ifsc.slice(-4)}`,
     dpdp_purpose: "Cross-bank APP fraud freeze alert (Simulation)",
     timestamp_utc: new Date().toISOString(),
+  };
+}
+
+/**
+ * Triggers a realistic 1-click LOW / MEDIUM / HIGH / RANDOM fraud scenario
+ * via POST /v1/demo/simulate-scenario.
+ */
+export async function simulateScenario(
+  tier: ScenarioTier = "RANDOM",
+  mode: ApiMode = getApiMode(),
+  options?: { timeoutMs?: number; signal?: AbortSignal }
+): Promise<SimulateScenarioResponse> {
+  if (mode === "live") {
+    return postJson<SimulateScenarioRequest, SimulateScenarioResponse>(
+      "/v1/demo/simulate-scenario",
+      { tier },
+      options
+    );
+  }
+
+  const resolvedTier: "LOW" | "MEDIUM" | "HIGH" =
+    tier === "RANDOM"
+      ? (["LOW", "MEDIUM", "HIGH"] as const)[Math.floor(Math.random() * 3)]
+      : tier;
+
+  const mockMap: Record<
+    "LOW" | "MEDIUM" | "HIGH",
+    Omit<SimulateScenarioResponse, "status" | "requested_tier" | "actual_tier" | "payee_pprt" | "tx_ids">
+  > = {
+    LOW: {
+      risk_score: 0.14,
+      risk_tier: "LOW",
+      cooling_off_seconds: 0,
+      safe_amount_cap: null,
+      intervention_mode: "ALLOW",
+      reason_codes: ["LOW_PASSTHROUGH_BASELINE", "LGBM_BEHAVIOURAL_RISK_SCORE"],
+    },
+    MEDIUM: {
+      risk_score: 0.56,
+      risk_tier: "MEDIUM",
+      cooling_off_seconds: 8,
+      safe_amount_cap: 2000,
+      intervention_mode: "COOLING_OFF_5S",
+      reason_codes: ["ELEVATED_INFLOW_VELOCITY", "HIGH_PASSTHROUGH_RATIO"],
+    },
+    HIGH: {
+      risk_score: 0.87,
+      risk_tier: "HIGH",
+      cooling_off_seconds: 60,
+      safe_amount_cap: 500,
+      intervention_mode: "COOLING_OFF_60S_CAP",
+      reason_codes: ["SLEEPER_MULE_ACTIVATION", "MULE_HOP_PROXIMITY"],
+    },
+  };
+
+  return {
+    status: "simulated",
+    requested_tier: tier,
+    actual_tier: resolvedTier,
+    payee_pprt: `mock_pprt_${resolvedTier.toLowerCase()}`,
+    tx_ids: [`TX-MOCK-${Date.now().toString().slice(-6)}`],
+    ...mockMap[resolvedTier],
   };
 }
 
@@ -473,5 +538,67 @@ export async function notifyHomeBank(
     masked_branch_ifsc: `${ifsc.slice(0, 4)}****${ifsc.slice(-4)}`,
     dpdp_purpose: "Cross-bank APP fraud freeze alert (Simulation)",
     timestamp_utc: new Date().toISOString(),
+  };
+}
+
+/**
+ * Triggers a realistic 1-click LOW / MEDIUM / HIGH / RANDOM fraud scenario
+ * via POST /v1/demo/simulate-scenario.
+ */
+export async function simulateScenario(
+  tier: ScenarioTier = "RANDOM",
+  mode: ApiMode = getApiMode(),
+  options?: { timeoutMs?: number; signal?: AbortSignal }
+): Promise<SimulateScenarioResponse> {
+  if (mode === "live") {
+    return postJson<SimulateScenarioRequest, SimulateScenarioResponse>(
+      "/v1/demo/simulate-scenario",
+      { tier },
+      options
+    );
+  }
+
+  const resolvedTier: "LOW" | "MEDIUM" | "HIGH" =
+    tier === "RANDOM"
+      ? (["LOW", "MEDIUM", "HIGH"] as const)[Math.floor(Math.random() * 3)]
+      : tier;
+
+  const mockMap: Record<
+    "LOW" | "MEDIUM" | "HIGH",
+    Omit<SimulateScenarioResponse, "status" | "requested_tier" | "actual_tier" | "payee_pprt" | "tx_ids">
+  > = {
+    LOW: {
+      risk_score: 0.14,
+      risk_tier: "LOW",
+      cooling_off_seconds: 0,
+      safe_amount_cap: null,
+      intervention_mode: "ALLOW",
+      reason_codes: ["LOW_PASSTHROUGH_BASELINE", "LGBM_BEHAVIOURAL_RISK_SCORE"],
+    },
+    MEDIUM: {
+      risk_score: 0.56,
+      risk_tier: "MEDIUM",
+      cooling_off_seconds: 8,
+      safe_amount_cap: 2000,
+      intervention_mode: "COOLING_OFF_5S",
+      reason_codes: ["ELEVATED_INFLOW_VELOCITY", "HIGH_PASSTHROUGH_RATIO"],
+    },
+    HIGH: {
+      risk_score: 0.87,
+      risk_tier: "HIGH",
+      cooling_off_seconds: 60,
+      safe_amount_cap: 500,
+      intervention_mode: "COOLING_OFF_60S_CAP",
+      reason_codes: ["SLEEPER_MULE_ACTIVATION", "MULE_HOP_PROXIMITY"],
+    },
+  };
+
+  return {
+    status: "simulated",
+    requested_tier: tier,
+    actual_tier: resolvedTier,
+    payee_pprt: `mock_pprt_${resolvedTier.toLowerCase()}`,
+    tx_ids: [`TX-MOCK-${Date.now().toString().slice(-6)}`],
+    ...mockMap[resolvedTier],
   };
 }
