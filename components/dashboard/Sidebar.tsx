@@ -46,14 +46,17 @@ export function Sidebar({
     <aside className="w-full lg:w-64 bg-[#111113] border-b lg:border-b-0 lg:border-r border-[#27272A] flex flex-col justify-between shrink-0">
       <div>
         <div className="p-5 border-b border-[#27272A] flex items-center justify-between lg:justify-start">
-          <div>
+          <Link
+            href="/"
+            className="block rounded-lg px-2 py-1 -mx-2 -my-1 cursor-pointer hover:bg-[#18181B] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FAFAFA]/40"
+          >
             <div className="text-sm font-semibold text-[#FAFAFA] tracking-tight">
               VajraSense
             </div>
             <div className="text-[11px] text-[#71717A]">
               Command Centre
             </div>
-          </div>
+          </Link>
 
           <Link
             href="/app"
