@@ -14,11 +14,19 @@ export interface OprfEvaluateResponse {
   oprf_output_hex?: string;
 }
 
+export interface RiskScoreContext {
+  first_time_payee?: boolean;
+  source?: string;
+  active_call?: boolean;
+  name_matches_listing?: boolean;
+}
+
 export interface RiskScoreRequest {
   src_pprt: string;
   dst_pprt: string;
   amount: number;
   ts: number;
+  context?: RiskScoreContext;
 }
 
 export type RiskTier = "LOW" | "MEDIUM" | "HIGH" | "UNKNOWN";
@@ -78,6 +86,9 @@ export interface GraphSnapshotNode {
   id: string;
   pprt: string;
   label: string;
+  bank_id?: string;
+  branch_ifsc?: string;
+  masked_branch_ifsc?: string;
   risk_tier: RiskTier;
   taint_score: number;
   trust_shield?: number;
@@ -87,6 +98,25 @@ export interface GraphSnapshotNode {
   outflow_15m?: number;
   tx_count?: number;
   last_seen?: string | null;
+}
+
+export interface DpipNotifyBankRequest {
+  pprt?: string;
+  payee?: string;
+  bank_id?: string;
+  branch_ifsc?: string;
+  reason?: string;
+}
+
+export interface DpipNotifyBankResponse {
+  status: string;
+  alert_id: string;
+  pprt: string;
+  bank_id: string;
+  branch_ifsc: string;
+  masked_branch_ifsc: string;
+  dpdp_purpose: string;
+  timestamp_utc: string;
 }
 
 export interface GraphSnapshotEdge {

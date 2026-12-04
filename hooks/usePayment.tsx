@@ -46,6 +46,7 @@ const INITIAL_SESSION: PaymentSession = {
   activeScreen: "SPLASH",
   activeTab: "home",
   selectedRecipient: null,
+  paymentSource: "upi_id",
   amount: 0,
   note: "",
   selectedBank: DEMO_BANKS[0],
@@ -152,6 +153,7 @@ export function PaymentProvider({ children }: { children: React.ReactNode }) {
         ...prev,
         machineState: "RECIPIENT_SELECTED",
         selectedRecipient: recipient,
+        paymentSource: prev.activeScreen === "SCANNER" ? "qr" : "upi_id",
         selfTargetBank: null,
         amount: 0,
         note: "",
@@ -240,7 +242,8 @@ export function PaymentProvider({ children }: { children: React.ReactNode }) {
     async (
       currentState: PaymentMachineState,
       recipient: DemoRecipient,
-      amount: number
+      amount: number,
+      paymentSource: "qr" | "upi_id" = "upi_id"
     ) => {
       const requestSeq = ++riskRequestSeqRef.current;
 
@@ -256,6 +259,10 @@ export function PaymentProvider({ children }: { children: React.ReactNode }) {
         dstVpa: recipient.vpa,
         amount,
         mode: apiMode,
+        context: {
+          first_time_payee: true,
+          source: paymentSource,
+        },
       });
 
       // Discard stale responses if user changed recipient/amount/bank or cancelled
@@ -349,17 +356,23 @@ export function PaymentProvider({ children }: { children: React.ReactNode }) {
   const initiatePrePinRiskCheck = useCallback(async () => {
     if (!session.selectedRecipient || session.amount <= 0) return;
     const bankState = assertTransition(session.machineState, "BANK_SELECTED");
-    await runPrePinRiskCheck(bankState, session.selectedRecipient, session.amount);
-  }, [runPrePinRiskCheck, session.amount, session.machineState, session.selectedRecipient]);
+    await runPrePinRiskCheck(
+      bankState,
+      session.selectedRecipient,
+      session.amount,
+      session.paymentSource
+    );
+  }, [runPrePinRiskCheck, session.amount, session.machineState, session.paymentSource, session.selectedRecipient]);
 
   const retryRiskCheck = useCallback(async () => {
     if (!session.selectedRecipient || session.amount <= 0) return;
     await runPrePinRiskCheck(
       session.machineState,
       session.selectedRecipient,
-      session.amount
+      session.amount,
+      session.paymentSource
     );
-  }, [runPrePinRiskCheck, session.amount, session.machineState, session.selectedRecipient]);
+  }, [runPrePinRiskCheck, session.amount, session.machineState, session.paymentSource, session.selectedRecipient]);
 
   const cancelPayment = useCallback(() => {
     // Invalidate any in-flight risk requests and pending tx ID; cancelled payments NEVER ingest

@@ -110,7 +110,10 @@ export default function DashboardPage() {
           label: n.label || shortPprt(n.pprt || n.id),
           pprt: shortPprt(n.pprt || n.id),
           role: tier === "HIGH" ? "Flagged Node" : "Live Node",
-          bankNode: "Live Switch",
+          bankNode: n.bank_id ? `${n.bank_id} (${n.masked_branch_ifsc ?? n.branch_ifsc ?? "DPIP"})` : "Live Switch",
+          bankId: n.bank_id ?? null,
+          branchIfsc: n.branch_ifsc ?? null,
+          maskedBranchIfsc: n.masked_branch_ifsc ?? null,
           riskTier: tier,
           riskScore: n.taint_score,
           taintScore: n.taint_score,
@@ -207,7 +210,12 @@ export default function DashboardPage() {
 
   useEffect(() => {
     void hydrateLiveGraph();
-  }, [hydrateLiveGraph]);
+    if (!isLiveMode) return;
+    const pollTimer = setInterval(() => {
+      void hydrateLiveGraph();
+    }, 4000);
+    return () => clearInterval(pollTimer);
+  }, [hydrateLiveGraph, isLiveMode]);
 
   const handleSseEvent = useCallback((event: ParsedSseEvent) => {
     const d = event.data;

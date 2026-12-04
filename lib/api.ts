@@ -1,6 +1,8 @@
 import type {
   ApiErrorDetail,
   ApiMode,
+  DpipNotifyBankRequest,
+  DpipNotifyBankResponse,
   GraphSnapshotResponse,
   HealthResponse,
   OprfEvaluateRequest,
@@ -73,6 +75,34 @@ export async function checkBackendHealth(options?: {
     clearTimeout(timer);
     options?.signal?.removeEventListener("abort", onExternalAbort);
   }
+}
+
+/**
+ * Triggers a DPIP home-bank & branch freeze notification for a node PPRT.
+ */
+export async function notifyHomeBank(
+  req: DpipNotifyBankRequest,
+  mode: ApiMode = getApiMode(),
+  options?: { timeoutMs?: number; signal?: AbortSignal }
+): Promise<DpipNotifyBankResponse> {
+  if (mode === "live") {
+    return postJson<DpipNotifyBankRequest, DpipNotifyBankResponse>(
+      "/v1/dpip/notify-bank",
+      req,
+      options
+    );
+  }
+  const ifsc = req.branch_ifsc || "SBIN0001234";
+  return {
+    status: "notified",
+    alert_id: `DPIP-MOCK-${Date.now().toString().slice(-6)}`,
+    pprt: req.pprt || req.payee || "mock_pprt",
+    bank_id: req.bank_id || "SBI",
+    branch_ifsc: ifsc,
+    masked_branch_ifsc: `${ifsc.slice(0, 4)}****${ifsc.slice(-4)}`,
+    dpdp_purpose: "Cross-bank APP fraud freeze alert (Simulation)",
+    timestamp_utc: new Date().toISOString(),
+  };
 }
 
 export class ApiRequestError extends Error {
@@ -416,4 +446,32 @@ export async function fetchGraphSnapshot(
     clearTimeout(timer);
     options?.signal?.removeEventListener("abort", onExternalAbort);
   }
+}
+
+/**
+ * Triggers a DPIP home-bank & branch freeze notification for a node PPRT.
+ */
+export async function notifyHomeBank(
+  req: DpipNotifyBankRequest,
+  mode: ApiMode = getApiMode(),
+  options?: { timeoutMs?: number; signal?: AbortSignal }
+): Promise<DpipNotifyBankResponse> {
+  if (mode === "live") {
+    return postJson<DpipNotifyBankRequest, DpipNotifyBankResponse>(
+      "/v1/dpip/notify-bank",
+      req,
+      options
+    );
+  }
+  const ifsc = req.branch_ifsc || "SBIN0001234";
+  return {
+    status: "notified",
+    alert_id: `DPIP-MOCK-${Date.now().toString().slice(-6)}`,
+    pprt: req.pprt || req.payee || "mock_pprt",
+    bank_id: req.bank_id || "SBI",
+    branch_ifsc: ifsc,
+    masked_branch_ifsc: `${ifsc.slice(0, 4)}****${ifsc.slice(-4)}`,
+    dpdp_purpose: "Cross-bank APP fraud freeze alert (Simulation)",
+    timestamp_utc: new Date().toISOString(),
+  };
 }

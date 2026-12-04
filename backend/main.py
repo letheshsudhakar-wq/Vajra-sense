@@ -713,6 +713,63 @@ class OnboardingScreenResponse(BaseModel):
     pprt: str
 
 
+class DpipNotifyBankRequest(BaseModel):
+    pprt: Optional[str] = Field(default=None, description="Target node PPRT.")
+    payee: Optional[str] = Field(default=None, description="Target payee VPA or PPRT.")
+    bank_id: Optional[str] = Field(default=None, description="Optional home bank ID override.")
+    branch_ifsc: Optional[str] = Field(default=None, description="Optional branch IFSC override.")
+    reason: Optional[str] = Field(
+        default=None,
+        description="Purpose-limited APP fraud freeze alert reason.",
+    )
+
+    @model_validator(mode="after")
+    def validate_target_present(self) -> "DpipNotifyBankRequest":
+        if not (self.pprt and self.pprt.strip()) and not (self.payee and self.payee.strip()):
+            raise ValueError("Provide either 'pprt' or 'payee'")
+        return self
+
+
+class DpipNotifyBankResponse(BaseModel):
+    status: str = "notified"
+    alert_id: str
+    pprt: str
+    bank_id: str
+    branch_ifsc: str
+    masked_branch_ifsc: str
+    dpdp_purpose: str
+    timestamp_utc: str
+
+
+_HOME_BANK_POOL: list[tuple[str, str]] = [
+    ("SBI", "SBIN0001234"),
+    ("ICICI", "ICIC0000412"),
+    ("HDFC", "HDFC0000891"),
+    ("AXIS", "UTIB0000406"),
+]
+
+
+def _resolve_home_bank(
+    node_id: str,
+    bank_id: Optional[str] = None,
+    branch_ifsc: Optional[str] = None,
+) -> tuple[str, str]:
+    idx = int(hashlib.sha256(node_id.encode("utf-8")).hexdigest()[:8], 16) % len(_HOME_BANK_POOL)
+    default_bank, default_ifsc = _HOME_BANK_POOL[idx]
+    resolved_bank = (bank_id or default_bank).strip().upper()
+    if branch_ifsc and branch_ifsc.strip():
+        resolved_ifsc = branch_ifsc.strip().upper()
+    else:
+        bank_map = {b: ifsc for b, ifsc in _HOME_BANK_POOL}
+        resolved_ifsc = bank_map.get(resolved_bank, default_ifsc)
+    return resolved_bank, resolved_ifsc
+
+
+def _mask_ifsc(ifsc: str) -> str:
+    cleaned = ifsc.strip().upper()
+    return f"{cleaned[:4]}****{cleaned[-4:]}" if len(cleaned) >= 8 else cleaned
+
+
 # ---------------------------------------------------------------------------
 # Demo Persona Seed Definitions (shared with backend/seed_demo.py)
 # ---------------------------------------------------------------------------
@@ -731,6 +788,8 @@ DEMO_PERSONAS_SPEC: list[dict[str, Any]] = [
         "baseline_avg_amount": 1200.0,
         "device_account_count": 1,
         "mulehunter_flag": False,
+        "bank_id": "ICICI",
+        "branch_ifsc": "ICIC0000412",
         "expected_risk": "LOW",
     },
     {
@@ -746,6 +805,8 @@ DEMO_PERSONAS_SPEC: list[dict[str, Any]] = [
         "baseline_avg_amount": 2500.0,
         "device_account_count": 2,
         "mulehunter_flag": False,
+        "bank_id": "HDFC",
+        "branch_ifsc": "HDFC0000891",
         "expected_risk": "HIGH + 60s cooling-off & safe cap",
     },
     {
@@ -761,6 +822,8 @@ DEMO_PERSONAS_SPEC: list[dict[str, Any]] = [
         "baseline_avg_amount": 2200.0,
         "device_account_count": 1,
         "mulehunter_flag": False,
+        "bank_id": "AXIS",
+        "branch_ifsc": "UTIB0000406",
         "expected_risk": "MEDIUM + 8s cooling-off",
     },
     {
@@ -776,6 +839,8 @@ DEMO_PERSONAS_SPEC: list[dict[str, Any]] = [
         "baseline_avg_amount": 685.0,
         "device_account_count": 1,
         "mulehunter_flag": False,
+        "bank_id": "SBI",
+        "branch_ifsc": "SBIN0001234",
         "expected_risk": "LOW (Trust Shield)",
     },
     {
@@ -791,6 +856,8 @@ DEMO_PERSONAS_SPEC: list[dict[str, Any]] = [
         "baseline_avg_amount": 350.0,
         "device_account_count": 4,
         "mulehunter_flag": False,
+        "bank_id": "SBI",
+        "branch_ifsc": "SBIN0004091",
         "expected_risk": "HIGH (Sleeper Z-Score + Shared Device + 60s cap)",
     },
 ]
@@ -863,6 +930,8 @@ async def seed_demo_personas(
             "baseline_avg_amount": f"{persona.get('baseline_avg_amount', 500.0):.2f}",
             "device_account_count": str(persona.get("device_account_count", 1)),
             "mulehunter_flag": "1" if persona.get("mulehunter_flag") else "0",
+            "bank_id": str(persona.get("bank_id", "SBI")),
+            "branch_ifsc": str(persona.get("branch_ifsc", "SBIN0001234")),
             "persona": persona["name"],
         }
         if persona["taint_score"] > 0.0:
@@ -1071,6 +1140,9 @@ async def tx_ingest(payload: TxIngestRequest) -> TxIngestResponse:
         else datetime.now(timezone.utc).isoformat()
     )
 
+    src_bank, src_ifsc = _resolve_home_bank(src)
+    dst_bank, dst_ifsc = _resolve_home_bank(dst)
+
     pipe = r.pipeline()
     pipe.sadd(_out_edges_key(src), dst)
     pipe.sadd(_in_edges_key(dst), src)
@@ -1078,10 +1150,14 @@ async def tx_ingest(payload: TxIngestRequest) -> TxIngestResponse:
     pipe.hincrbyfloat(_node_key(src), "total_sent", payload.amount)
     pipe.hincrbyfloat(_node_key(src), "outflow_15m", payload.amount)
     pipe.hset(_node_key(src), "last_seen", now_iso)
+    pipe.hsetnx(_node_key(src), "bank_id", src_bank)
+    pipe.hsetnx(_node_key(src), "branch_ifsc", src_ifsc)
     pipe.hincrby(_node_key(dst), "tx_count", 1)
     pipe.hincrbyfloat(_node_key(dst), "total_received", payload.amount)
     pipe.hincrbyfloat(_node_key(dst), "inflow_15m", payload.amount)
     pipe.hset(_node_key(dst), "last_seen", now_iso)
+    pipe.hsetnx(_node_key(dst), "bank_id", dst_bank)
+    pipe.hsetnx(_node_key(dst), "branch_ifsc", dst_ifsc)
     dst_extra_fields: dict[str, str] = {}
     if payload.mulehunter_flag is not None:
         dst_extra_fields["mulehunter_flag"] = "1" if payload.mulehunter_flag else "0"
@@ -1411,7 +1487,13 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
             ),
         )
         blended_score = max(ml_risk, taint_score)
-        base_score = min(1.0, max(blended_score, heuristic_score))
+        unverified_floor = 0.0
+        if tx_count == 0:
+            unverified_floor = 0.28 if payload.amount >= 5000 else 0.18
+            reason_codes.append("NEW_UNVERIFIED_PAYEE")
+            reasons.append("First-time recipient with no prior verified history")
+
+        base_score = min(1.0, max(blended_score, heuristic_score, unverified_floor))
         combined = round(min(1.0, base_score + context_risk), 4)
 
         if ml_risk > 0.0:
@@ -1833,6 +1915,57 @@ async def demo_reset() -> DemoResetResponse:
     )
 
 
+@app.post("/v1/dpip/notify-bank", response_model=DpipNotifyBankResponse)
+async def dpip_notify_bank(payload: DpipNotifyBankRequest) -> DpipNotifyBankResponse:
+    r = _require_redis()
+    raw_target = (payload.pprt or payload.payee or "").strip()
+    _, pprt = _resolve_target_pprt(raw_target)
+    node_data = await r.hgetall(_node_key(pprt))
+    resolved_bank, resolved_ifsc = _resolve_home_bank(
+        pprt,
+        bank_id=payload.bank_id or node_data.get("bank_id"),
+        branch_ifsc=payload.branch_ifsc or node_data.get("branch_ifsc"),
+    )
+    masked_ifsc = _mask_ifsc(resolved_ifsc)
+    timestamp_utc = datetime.now(timezone.utc).isoformat()
+    alert_id = f"DPIP-{uuid.uuid4().hex[:10].upper()}"
+    dpdp_purpose = "Cross-bank APP fraud freeze alert (DPDP Act 2023 Sec. 7)"
+
+    await r.hset(
+        _node_key(pprt),
+        mapping={
+            "bank_id": resolved_bank,
+            "branch_ifsc": resolved_ifsc,
+            "dpip_freeze_notified": "1",
+            "last_dpip_alert_id": alert_id,
+            "last_dpip_notify_at": timestamp_utc,
+        },
+    )
+
+    alert_record = {
+        "alert_id": alert_id,
+        "pprt": pprt,
+        "bank_id": resolved_bank,
+        "masked_branch_ifsc": masked_ifsc,
+        "reason": (payload.reason or "Suspicious mule-network velocity/taint alert").strip(),
+        "dpdp_purpose": dpdp_purpose,
+        "timestamp_utc": timestamp_utc,
+    }
+    await r.rpush("vajra:dpip:alerts", json.dumps(alert_record))
+    await broadcaster.publish("DPIP_BANK_NOTIFIED", alert_record, redis_client=r)
+
+    return DpipNotifyBankResponse(
+        status="notified",
+        alert_id=alert_id,
+        pprt=pprt,
+        bank_id=resolved_bank,
+        branch_ifsc=resolved_ifsc,
+        masked_branch_ifsc=masked_ifsc,
+        dpdp_purpose=dpdp_purpose,
+        timestamp_utc=timestamp_utc,
+    )
+
+
 @app.get("/v1/graph")
 async def get_graph_snapshot(
     limit: int = Query(default=200, ge=1, le=500, description="Max recent transactions/edges to return."),
@@ -1873,12 +2006,20 @@ async def get_graph_snapshot(
             else:
                 risk_tier = "MEDIUM"
 
+            bank_id, branch_ifsc = _resolve_home_bank(
+                node_id,
+                bank_id=data.get("bank_id"),
+                branch_ifsc=data.get("branch_ifsc"),
+            )
             short_pprt = f"pprt_{node_id[:8]}...{node_id[-4:]}" if len(node_id) > 16 else node_id
             nodes.append(
                 {
                     "id": node_id,
                     "pprt": node_id,
                     "label": data.get("persona") or short_pprt,
+                    "bank_id": bank_id,
+                    "branch_ifsc": branch_ifsc,
+                    "masked_branch_ifsc": _mask_ifsc(branch_ifsc),
                     "risk_tier": risk_tier,
                     "taint_score": round(taint_score, 6),
                     "trust_shield": round(trust_shield, 6),

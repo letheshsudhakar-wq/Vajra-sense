@@ -41,6 +41,60 @@ const REASON_DICTIONARY: Record<
     commandCentreText:
       "Normal 15m velocity and zero flagged-cluster taint proximity.",
   },
+  NEW_UNVERIFIED_PAYEE: {
+    customerText:
+      "First-time recipient with no prior verified history.",
+    commandCentreText:
+      "Baseline risk floor applied for unseen PPRT without Trust Shield history.",
+  },
+  FIRST_TIME_QR_PAYEE: {
+    customerText:
+      "First-time payment initiated via QR code.",
+    commandCentreText:
+      "QR payment to an unfamiliar recipient.",
+  },
+  TRUST_SHIELD_VERIFIED_HISTORY: {
+    customerText:
+      "Verified merchant history with Trust Shield protection.",
+    commandCentreText:
+      "Innocent-User Trust Shield suppressed false-positive taint elevation.",
+  },
+  "1_HOP_MULE_TAINT_PROXIMITY": {
+    customerText:
+      "This recipient is directly linked to an account flagged for suspicious activity.",
+    commandCentreText:
+      "1-hop taint proximity from a confirmed fraud/mule account.",
+  },
+  SLEEPER_MULE_REGIME_SPIKE: {
+    customerText:
+      "Unusual high-value transfer spike compared to this account's normal activity.",
+    commandCentreText:
+      "Dormant/aged account Z-score spike >10x above baseline.",
+  },
+  SHARED_DEVICE_RENTED_MULE: {
+    customerText:
+      "This account is linked to a device shared across multiple unrelated accounts.",
+    commandCentreText:
+      "Device shared across 3+ accounts (rented mule indicator).",
+  },
+  MULEHUNTER_INTRA_BANK_ALERT: {
+    customerText:
+      "Flagged by intra-bank mule detection signals.",
+    commandCentreText:
+      "RBIH MuleHunter.ai intra-bank alert signal.",
+  },
+  ACTIVE_VOICE_CALL_DETECTED: {
+    customerText:
+      "Active voice call detected during payment — beware of social engineering.",
+    commandCentreText:
+      "Payer active voice call coercion boost applied.",
+  },
+  PAYEE_NAME_LISTING_MISMATCH: {
+    customerText:
+      "Payee name does not match the QR code or listing.",
+    commandCentreText:
+      "Payee name mismatch against QR/listing metadata.",
+  },
 };
 
 export function explainReasonCode(code: string): ReasonExplanation {

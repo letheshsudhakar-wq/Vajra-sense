@@ -45,6 +45,12 @@ export function useRiskScore() {
       dstVpa: string;
       amount: number;
       mode?: ApiMode;
+      context?: {
+        first_time_payee?: boolean;
+        source?: string;
+        active_call?: boolean;
+        name_matches_listing?: boolean;
+      };
     }): Promise<{
       trace: CryptographicTrace;
       assessment: RiskAssessment;
@@ -65,6 +71,7 @@ export function useRiskScore() {
             dst_pprt: dstPprt,
             amount: params.amount,
             ts: Math.floor(Date.now() / 1000),
+            ...(params.context ? { context: params.context } : {}),
           },
           {
             mode,

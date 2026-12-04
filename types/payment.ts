@@ -44,6 +44,7 @@ export interface PaymentSession {
   activeScreen: MobileScreenRoute;
   activeTab: "home" | "money" | "you";
   selectedRecipient: DemoRecipient | null;
+  paymentSource: "qr" | "upi_id";
   amount: number;
   note: string;
   selectedBank: DemoBankAccount;

@@ -2,7 +2,8 @@
 
 import dynamic from "next/dynamic";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ZoomIn, ZoomOut, Maximize2, RotateCcw } from "lucide-react";
+import { ZoomIn, ZoomOut, Maximize2, RotateCcw, ShieldAlert, CheckCircle2 } from "lucide-react";
+import { getApiMode, notifyHomeBank } from "@/lib/api";
 import { formatInr } from "@/lib/utils";
 import type { RiskTier } from "@/types/api";
 
@@ -21,6 +22,9 @@ export interface GraphNode {
   pprt: string;
   role: string;
   bankNode: string | null;
+  bankId?: string | null;
+  branchIfsc?: string | null;
+  maskedBranchIfsc?: string | null;
   riskTier: RiskTier;
   riskScore: number | null;
   taintScore: number | null;
@@ -174,6 +178,8 @@ export function MuleNetwork({
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(
     () => (nodes[2] || nodes[0])?.id ?? null
   );
+  const [notifyingBank, setNotifyingBank] = useState(false);
+  const [notifyStatusByNode, setNotifyStatusByNode] = useState<Record<string, string>>({});
 
   const selectedNode = useMemo<GraphNode | null>(() => {
     if (nodes.length === 0) return null;
@@ -357,11 +363,9 @@ export function MuleNetwork({
             maxZoom={3}
             cooldownTicks={isDemoTopology ? 0 : 80}
             nodeRelSize={14}
-            linkDirectionalArrowLength={7}
+            linkDirectionalArrowLength={6}
             linkDirectionalArrowRelPos={0.86}
-            linkDirectionalParticles={(link) =>
-              (link as GraphLink).isMuleEdge ? 3 : 1
-            }
+            linkDirectionalParticles={2}
             linkDirectionalParticleWidth={2.5}
             linkDirectionalParticleColor={(link) =>
               (link as GraphLink).isMuleEdge ? "#FF4757" : "#00D4AA"
@@ -528,8 +532,20 @@ export function MuleNetwork({
             </div>
             <div className="flex justify-between">
               <span className="text-slate-400">Bank Affiliation:</span>
-              <span className="text-white">{selectedNode.bankNode ?? "Unavailable"}</span>
+              <span className="text-white">
+                {selectedNode.bankId
+                  ? `${selectedNode.bankId} (${selectedNode.maskedBranchIfsc ?? selectedNode.branchIfsc ?? "DPIP"})`
+                  : (selectedNode.bankNode ?? "Unavailable")}
+              </span>
             </div>
+            {selectedNode.branchIfsc && (
+              <div className="flex justify-between">
+                <span className="text-slate-400">Home Branch (DPIP):</span>
+                <span className="font-mono text-slate-200">
+                  {selectedNode.maskedBranchIfsc ?? selectedNode.branchIfsc}
+                </span>
+              </div>
+            )}
             <div className="flex justify-between">
               <span className="text-slate-400">Risk Score:</span>
               <span className="font-mono text-white">
@@ -582,6 +598,52 @@ export function MuleNetwork({
               ))}
             </div>
           )}
+
+          <div>
+            <button
+              type="button"
+              disabled={notifyingBank}
+              onClick={async () => {
+                if (!selectedNode || notifyingBank) return;
+                setNotifyingBank(true);
+                try {
+                  const res = await notifyHomeBank(
+                    {
+                      pprt: selectedNode.id,
+                      bank_id: selectedNode.bankId ?? undefined,
+                      branch_ifsc: selectedNode.branchIfsc ?? undefined,
+                      reason: `DPIP freeze alert from Command Centre (${selectedNode.riskTier})`,
+                    },
+                    getApiMode()
+                  );
+                  setNotifyStatusByNode((prev) => ({
+                    ...prev,
+                    [selectedNode.id]: `Notified ${res.bank_id} (${res.masked_branch_ifsc}) • ${res.alert_id}`,
+                  }));
+                } catch (err) {
+                  setNotifyStatusByNode((prev) => ({
+                    ...prev,
+                    [selectedNode.id]:
+                      err instanceof Error ? err.message : "Failed to notify home bank.",
+                  }));
+                } finally {
+                  setNotifyingBank(false);
+                }
+              }}
+              className="w-full py-2 px-3 rounded-lg bg-[#FF4757]/15 hover:bg-[#FF4757]/25 border border-[#FF4757]/40 text-[#FF4757] text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
+            >
+              <ShieldAlert className="w-3.5 h-3.5" />
+              <span>
+                {notifyingBank ? "Sending DPIP Alert..." : "Notify Home Bank (DPIP Freeze)"}
+              </span>
+            </button>
+            {notifyStatusByNode[selectedNode.id] && (
+              <div className="mt-2 px-2.5 py-1.5 rounded-lg bg-[#00D4AA]/10 border border-[#00D4AA]/30 text-[11px] text-[#00D4AA] flex items-center gap-1.5">
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">{notifyStatusByNode[selectedNode.id]}</span>
+              </div>
+            )}
+          </div>
 
           <div>
             <div className="text-xs font-medium text-slate-300 mb-2">
