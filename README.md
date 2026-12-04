@@ -31,8 +31,8 @@ VajraSense combines client-side **RFC 9497 `ristretto255-SHA512` Oblivious Pseud
 
 ### Core Components
 - **Frontend (`app/`, `components/`, `lib/`, `hooks/`)**:
-  - **View A (`/app`)**: UPI payment flow simulator with pre-PIN risk checks, 10-second cooling-off intervention on `HIGH` risk payees, and a live Cryptographic Privacy Inspector.
-  - **View B (`/dashboard`)**: Fraud Intelligence Command Centre with live SSE telemetry (`/v1/stream/events`), transaction network visualization, and demo reset controls.
+  - **View A (`/app`)**: UPI payment flow simulator with pre-PIN risk checks, graduated cooling-off buffers (`8s` / `60s`) with dynamic safe-amount caps, and a live Cryptographic Privacy Inspector.
+  - **View B (`/dashboard`)**: Fraud Intelligence Command Centre with live SSE telemetry (`/v1/stream/events`), graph snapshot hydration (`/v1/graph`), and demo reset controls.
 - **Backend (`backend/`)**:
   - Async FastAPI service (`backend/main.py`) backed by Upstash Redis (`rediss://`), PyNaCl scalar arithmetic, and `backend/model_lgbm.joblib`.
 
@@ -51,7 +51,8 @@ VajraSense combines client-side **RFC 9497 `ristretto255-SHA512` Oblivious Pseud
 
 - **Data Minimization**: Raw VPAs, phone numbers, and account numbers never leave the client device during OPRF-blinded risk checks and are not stored in `vajra:node:{pprt}` Redis hashes or emitted on `/v1/stream/events`.
 - **Purpose Limitation**: PPRTs are scoped strictly to cross-bank mule graph scoring and transaction taint propagation (`vajra:node:{pprt}`, `vajra:graph:out:{pprt}`, `vajra:graph:in:{pprt}`).
-- **Pre-Transaction Transparency & Friction**: High-risk payees trigger a 10-second pre-PIN cooling-off period (`cooling_off_seconds: 10`) paired with structured `reason_codes` rather than opaque silent blocks.
+- **Pre-Transaction Transparency & Friction**: Graduated pre-PIN cooling-off buffers (`8s` for `MEDIUM`, `60s` for `HIGH`) with dynamic safe-amount caps (`safe_amount_cap`: ₹2,000 for `MEDIUM`, ₹1,000 or ₹500 for `HIGH`) paired with structured `reason_codes` rather than opaque silent blocks.
+- **Tamper-Evident Branch Revocation**: `POST /v1/branch/revoke` (aligned with RBIH DPIP) records a SHA-256 hash-chained audit entry (`prev_hash`, `entry_hash`, `emp_id`, `emp_name`, `branch_ifsc`, `timestamp_utc`) in `vajra:audit:revocations`, verifiable via `GET /v1/branch/audit`.
 - *Note*: Cryptographic PPRTs are pseudonymous risk tokens; production deployments should enforce key rotation, access controls, and retention TTLs per Digital Personal Data Protection Act, 2023 compliance policies.
 
 ---
@@ -68,9 +69,14 @@ VajraSense combines client-side **RFC 9497 `ristretto255-SHA512` Oblivious Pseud
 | **Calibration High Threshold** | `0.050` |
 | **Graph Taint Hop Decay** | `0.75x` per hop (BFS up to 6 hops) |
 
-### Risk Blending & Innocent-User Trust Shield
+### Risk Blending, Sleeper-Mule Signals & Innocent-User Trust Shield
 - **11 Model Features**: `taint_score`, `passthrough_ratio`, `tx_velocity_per_hour`, `round_amount_ratio`, `night_tx_ratio`, `counterparty_diversity`, `tenure_days`, `is_merchant_acct`, `trust_shield_score`, `total_tx_count`, `avg_tx_amount`.
 - **Normalized ML Score**: `ml_risk = min(1.0, raw_prob / max(high_threshold, 0.05) * 0.75)`. When `ml_risk > 0` (and `trust_shield < 0.8`), `LGBM_BEHAVIOURAL_RISK_SCORE` is appended to `reason_codes` and blended via `max(ml_risk, taint_score, heuristic_score)`.
+- **Sleeper-Mule Z-Score & MuleHunter.ai Signals**: Self-normalized spike ratio `amount / max(baseline_avg_amount, 500.0)` detects aged accounts (`tenure_days >= 365`) bursting `>10x` (`SLEEPER_MULE_REGIME_SPIKE`), shared devices (`device_account_count >= 3` → `SHARED_DEVICE_RENTED_MULE`), and intra-bank alerts (`mulehunter_flag` → `MULEHUNTER_INTRA_BANK_ALERT`).
+- **Graduated Cooling-Off Buffers & Safe Caps**:
+  - `LOW` (`< 0.40`): `cooling_off_seconds = 0`, `safe_amount_cap = null`, `intervention_mode = "ALLOW"`.
+  - `MEDIUM` (`0.40 <= score < 0.75`): `cooling_off_seconds = 8`, `safe_amount_cap = 2000.0` (if `amount > 2000`), `intervention_mode = "COOLING_OFF_5S"`.
+  - `HIGH` (`>= 0.75`): `cooling_off_seconds = 60`, `safe_amount_cap = 1000.0` (or `500.0` if `taint_score >= 0.85`, when `amount > 1000`), `intervention_mode = "COOLING_OFF_60S_CAP"`.
 - **Innocent-User Trust Shield**: Accounts with `trust_shield >= 0.8` (such as high-volume legitimate grocery merchants) suppress false-positive taint/velocity elevation to `risk_tier: "LOW"` and emit `TRUST_SHIELD_VERIFIED_HISTORY`.
 
 ---
@@ -104,39 +110,42 @@ npm run dev
 | :--- | :--- | :--- |
 | `/health` | `GET` | Service & Upstash Redis health check (`{"status":"ok","redis":true}`) |
 | `/v1/oprf/evaluate` | `POST` | Blind `ristretto255` OPRF evaluation (`blinded_element`, returns `evaluated_element` + `eval_ms`) |
-| `/v1/risk/score` | `POST` | Pre-PIN PPRT risk scoring (LightGBM + Redis graph taint + Trust Shield) |
-| `/v1/tx/ingest` | `POST` | Transaction ingestion with `0.75x` hop BFS taint propagation |
+| `/v1/risk/score` | `POST` | Pre-PIN PPRT risk scoring (LightGBM + graph taint + Z-score + Trust Shield + graduated caps) |
+| `/v1/tx/ingest` | `POST` | Transaction ingestion with `0.75x` hop taint propagation + MuleHunter/device signals |
+| `/v1/graph` | `GET` | Snapshot of all `vajra:node:*` hashes and recent edges for `/dashboard` hydration |
 | `/v1/stream/events` | `GET` | Real-time SSE stream (`data: <json>` compatible with `EventSource.onmessage`) |
-| `/v1/demo/reset` | `POST` | Clears `vajra:*` Redis state and re-seeds the 4 demo personas |
+| `/v1/branch/revoke` | `POST` | DPIP branch revocation (`taint=0`, `trust_shield=0.95`, SHA-256 hash-chained audit + SSE) |
+| `/v1/branch/audit` | `GET` | Returns and verifies integrity of the SHA-256 hash-chained revocation log |
+| `/v1/demo/reset` | `POST` | Clears `vajra:*` Redis state and re-seeds the 5 demo personas |
 
 ```bash
 # 1. Health check
 curl -s http://localhost:8000/health
 
-# 2. Reset & seed demo personas
+# 2. Reset & seed 5 demo personas
 curl -s -X POST http://localhost:8000/v1/demo/reset
 
-# 3. Evaluate OPRF
-curl -s -X POST http://localhost:8000/v1/oprf/evaluate \
-  -H "Content-Type: application/json" \
-  -d '{"input":"mule.b@upi"}'
+# 3. Run 1-click end-to-end demo replay
+python backend/replay_demo.py --local
 
-# 4. Score risk
+# 4. Score sleeper mule risk
 curl -s -X POST http://localhost:8000/v1/risk/score \
   -H "Content-Type: application/json" \
-  -d '{"payee":"mule.b@upi","amount":1500}'
+  -d '{"payee":"sleeper.mule@upi","amount":7500}'
 
-# 5. Ingest transaction with 0.75x taint propagation
-curl -s -X POST http://localhost:8000/v1/tx/ingest \
+# 5. Branch revocation + audit log check
+curl -s -X POST http://localhost:8000/v1/branch/revoke \
   -H "Content-Type: application/json" \
-  -d '{"sender":"victim@upi","receiver":"mule1@upi","amount":25000,"is_fraud":true}'
+  -d '{"payee":"sleeper.mule@upi","emp_id":"BM-4091","emp_name":"Anita Deshmukh","branch_ifsc":"SBIN0004091","evidence_note":"KYC verified"}'
+curl -s http://localhost:8000/v1/branch/audit
 ```
 
 ### Seeded Demo Personas
 
-| Persona | Identifier | `taint_score` | `trust_shield` | `hops_to_flagged` | Expected `risk_tier` |
-| :--- | :--- | :---: | :---: | :---: | :--- |
-| Clean Merchant | `merchant@upi` | `0.00` | `1.0` | `99` | `LOW` (`TRUST_SHIELD_VERIFIED_HISTORY`) |
-| Compromised Mule B | `mule.b@upi` | `0.92` | `0.0` | `1` | `HIGH` (`cooling_off_seconds: 10`) |
-| 3-Hop Layering Node C | `layer.c@upi` | `0.52` | `0.0` | `3` | `MEDIUM` |
-| Innocent High-Volume Grocery Store | `kirana.store@upi` | `0.25` | `1.0` | `4` | `LOW` (`TRUST_SHIELD_VERIFIED_HISTORY`) |
+| Persona | Identifier | `taint_score` | `trust_shield` | Key Signals | Expected `risk_tier` |
+| :--- | :--- | :---: | :---: | :--- | :--- |
+| Clean Merchant | `merchant@upi` | `0.00` | `1.0` | `hops=99`, `tenure=365d` | `LOW` (`TRUST_SHIELD_VERIFIED_HISTORY`) |
+| Compromised Mule B | `mule.b@upi` | `0.92` | `0.0` | `hops=1`, high passthrough | `HIGH` (`60s` buffer, `COOLING_OFF_60S_CAP`) |
+| 3-Hop Layering Node C | `layer.c@upi` | `0.52` | `0.0` | `hops=3`, `inflow=20k` | `MEDIUM` (`8s` buffer, `COOLING_OFF_5S`) |
+| Innocent Grocery Store | `kirana.store@upi` | `0.25` | `1.0` | `hops=4`, `inflow=85k` | `LOW` (`TRUST_SHIELD_VERIFIED_HISTORY`) |
+| Sleeper Mule D | `sleeper.mule@upi` | `0.78` | `0.0` | `tenure=540d`, `baseline=350`, `devices=4` | `HIGH` (`60s` buffer, `SLEEPER_MULE_REGIME_SPIKE`, `SHARED_DEVICE_RENTED_MULE`) |

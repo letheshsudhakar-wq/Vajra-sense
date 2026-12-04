@@ -54,6 +54,7 @@ TAINT_DECAY = 0.75
 TAINT_EPSILON = 0.01
 MAX_TAINT_HOPS = 6
 RECENT_EVENTS_KEY = "vajra:events:recent"
+AUDIT_REVOCATIONS_KEY = "vajra:audit:revocations"
 MAX_RECENT_EVENTS = 100
 
 # ---------------------------------------------------------------------------
@@ -528,6 +529,8 @@ class RiskScoreResponse(BaseModel):
     risk_score: float
     risk_tier: Literal["LOW", "MEDIUM", "HIGH", "UNKNOWN"]
     cooling_off_seconds: int
+    safe_amount_cap: Optional[float] = None
+    intervention_mode: Literal["ALLOW", "COOLING_OFF_5S", "COOLING_OFF_60S_CAP"] = "ALLOW"
     latency_ms: float
     reason_codes: list[str]
     graph_context: RiskGraphContext
@@ -561,6 +564,25 @@ class TxIngestRequest(BaseModel):
         ge=0.0,
         le=1.0,
         description="Optional explicit taint score [0.0, 1.0] applied at the receiver before 0.75x hop propagation.",
+    )
+    mulehunter_flag: Optional[bool] = Field(
+        default=None,
+        description="Optional RBIH MuleHunter.ai intra-bank flag on the receiver.",
+    )
+    device_account_count: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description="Number of distinct UPI accounts observed on the receiver's device.",
+    )
+    baseline_avg_amount: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        description="Historical baseline average transaction amount for the receiver.",
+    )
+    tenure_days: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        description="Account tenure in days for sleeper-mule regime shift detection.",
     )
     max_hops: int = Field(default=MAX_TAINT_HOPS, ge=1, le=12)
     metadata: dict[str, Any] = Field(default_factory=dict)
@@ -602,6 +624,39 @@ class DemoResetResponse(BaseModel):
     personas: list[dict[str, Any]]
 
 
+class BranchRevokeRequest(BaseModel):
+    payee: str = Field(..., min_length=1, description="Payee VPA or 128-char hex PPRT.")
+    emp_id: str = Field(..., min_length=1, description="Branch officer employee ID.")
+    emp_name: str = Field(..., min_length=1, description="Branch officer full name.")
+    branch_ifsc: str = Field(..., min_length=1, description="Bank branch IFSC code.")
+    evidence_note: str = Field(..., min_length=1, description="Verification / revocation note.")
+
+
+class BranchAuditEntry(BaseModel):
+    prev_hash: str
+    entry_hash: str
+    pprt: str
+    emp_id: str
+    emp_name: str
+    branch_ifsc: str
+    evidence_note: str
+    timestamp_utc: str
+
+
+class BranchRevokeResponse(BaseModel):
+    status: str = "revoked"
+    pprt: str
+    taint_score: float = 0.0
+    trust_shield: float = 0.95
+    audit_entry: BranchAuditEntry
+
+
+class BranchAuditResponse(BaseModel):
+    count: int
+    chain_valid: bool
+    entries: list[BranchAuditEntry]
+
+
 # ---------------------------------------------------------------------------
 # Demo Persona Seed Definitions (shared with backend/seed_demo.py)
 # ---------------------------------------------------------------------------
@@ -616,6 +671,10 @@ DEMO_PERSONAS_SPEC: list[dict[str, Any]] = [
         "inflow_15m": 0.0,
         "outflow_15m": 0.0,
         "tx_count": 42,
+        "tenure_days": 365.0,
+        "baseline_avg_amount": 1200.0,
+        "device_account_count": 1,
+        "mulehunter_flag": False,
         "expected_risk": "LOW",
     },
     {
@@ -627,7 +686,11 @@ DEMO_PERSONAS_SPEC: list[dict[str, Any]] = [
         "inflow_15m": 45000.0,
         "outflow_15m": 43500.0,
         "tx_count": 18,
-        "expected_risk": "HIGH + 10s cooling-off",
+        "tenure_days": 14.0,
+        "baseline_avg_amount": 2500.0,
+        "device_account_count": 2,
+        "mulehunter_flag": False,
+        "expected_risk": "HIGH + 60s cooling-off & safe cap",
     },
     {
         "name": "Persona 3 (3-Hop Layering Node C)",
@@ -638,7 +701,11 @@ DEMO_PERSONAS_SPEC: list[dict[str, Any]] = [
         "inflow_15m": 20000.0,
         "outflow_15m": 18500.0,
         "tx_count": 9,
-        "expected_risk": "MEDIUM",
+        "tenure_days": 30.0,
+        "baseline_avg_amount": 2200.0,
+        "device_account_count": 1,
+        "mulehunter_flag": False,
+        "expected_risk": "MEDIUM + 8s cooling-off",
     },
     {
         "name": "Persona 4 (Innocent High-Volume Grocery Store)",
@@ -649,7 +716,26 @@ DEMO_PERSONAS_SPEC: list[dict[str, Any]] = [
         "inflow_15m": 85000.0,
         "outflow_15m": 81000.0,
         "tx_count": 124,
+        "tenure_days": 540.0,
+        "baseline_avg_amount": 685.0,
+        "device_account_count": 1,
+        "mulehunter_flag": False,
         "expected_risk": "LOW (Trust Shield)",
+    },
+    {
+        "name": "Persona 5 (Sleeper Mule D)",
+        "identifier": "sleeper.mule@upi",
+        "taint_score": 0.78,
+        "trust_shield": 0.0,
+        "hops_to_flagged": 2,
+        "inflow_15m": 18000.0,
+        "outflow_15m": 17200.0,
+        "tx_count": 14,
+        "tenure_days": 540.0,
+        "baseline_avg_amount": 350.0,
+        "device_account_count": 4,
+        "mulehunter_flag": False,
+        "expected_risk": "HIGH (Sleeper Z-Score + Shared Device + 60s cap)",
     },
 ]
 
@@ -717,6 +803,10 @@ async def seed_demo_personas(
             "hops_to_flagged": str(persona["hops_to_flagged"]),
             "inflow_15m": f"{persona['inflow_15m']:.2f}",
             "outflow_15m": f"{persona['outflow_15m']:.2f}",
+            "tenure_days": str(persona.get("tenure_days", 180.0)),
+            "baseline_avg_amount": f"{persona.get('baseline_avg_amount', 500.0):.2f}",
+            "device_account_count": str(persona.get("device_account_count", 1)),
+            "mulehunter_flag": "1" if persona.get("mulehunter_flag") else "0",
             "persona": persona["name"],
         }
         if persona["taint_score"] > 0.0:
@@ -764,8 +854,26 @@ async def _get_node_state(r: aioredis.Redis, node_id: str) -> dict[str, Any]:
         "counterparty_diversity": float(data["counterparty_diversity"]) if "counterparty_diversity" in data else None,
         "tenure_days": float(data["tenure_days"]) if "tenure_days" in data else None,
         "is_merchant_acct": float(data["is_merchant_acct"]) if "is_merchant_acct" in data else None,
+        "mulehunter_flag": data.get("mulehunter_flag") == "1",
+        "device_account_count": int(data.get("device_account_count", 1)),
+        "baseline_avg_amount": float(data["baseline_avg_amount"]) if "baseline_avg_amount" in data else None,
         "last_seen": data.get("last_seen"),
     }
+
+
+def _resolve_target_pprt(raw_identifier: str, explicit_token: Optional[str] = None) -> tuple[str, str]:
+    raw_target = raw_identifier.strip()
+    is_hex_pprt = len(raw_target) == 128 and all(c in "0123456789abcdefABCDEF" for c in raw_target)
+    if explicit_token:
+        return raw_target, explicit_token.strip().lower()
+    if is_hex_pprt:
+        return raw_target, raw_target.lower()
+    return raw_target, _derive_oprf_token(raw_target)
+
+
+def _compute_audit_entry_hash(entry_without_hash: dict[str, str]) -> str:
+    canonical = json.dumps(entry_without_hash, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 async def _propagate_taint_bfs(
@@ -928,6 +1036,17 @@ async def tx_ingest(payload: TxIngestRequest) -> TxIngestResponse:
     pipe.hincrbyfloat(_node_key(dst), "total_received", payload.amount)
     pipe.hincrbyfloat(_node_key(dst), "inflow_15m", payload.amount)
     pipe.hset(_node_key(dst), "last_seen", now_iso)
+    dst_extra_fields: dict[str, str] = {}
+    if payload.mulehunter_flag is not None:
+        dst_extra_fields["mulehunter_flag"] = "1" if payload.mulehunter_flag else "0"
+    if payload.device_account_count is not None:
+        dst_extra_fields["device_account_count"] = str(payload.device_account_count)
+    if payload.baseline_avg_amount is not None:
+        dst_extra_fields["baseline_avg_amount"] = f"{payload.baseline_avg_amount:.2f}"
+    if payload.tenure_days is not None:
+        dst_extra_fields["tenure_days"] = f"{payload.tenure_days:.1f}"
+    if dst_extra_fields:
+        pipe.hset(_node_key(dst), mapping=dst_extra_fields)
     await pipe.execute()
 
     sender_raw = await r.hget(_node_key(src), "taint")
@@ -986,14 +1105,10 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
     t0 = time.perf_counter()
     r = _require_redis()
 
-    raw_target = (payload.dst_pprt or payload.payee or "").strip()
-    is_hex_pprt = len(raw_target) == 128 and all(c in "0123456789abcdefABCDEF" for c in raw_target)
-    if payload.oprf_token:
-        dst_pprt = payload.oprf_token.strip().lower()
-    elif is_hex_pprt:
-        dst_pprt = raw_target.lower()
-    else:
-        dst_pprt = _derive_oprf_token(raw_target)
+    raw_target, dst_pprt = _resolve_target_pprt(
+        payload.dst_pprt or payload.payee or "",
+        explicit_token=payload.oprf_token,
+    )
 
     target_state = await _get_node_state(r, raw_target)
     token_state = await _get_node_state(r, dst_pprt) if dst_pprt != raw_target else target_state
@@ -1065,6 +1180,15 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
         if inflow_15m > 0 and tx_count > 0
         else float(payload.amount)
     )
+    mulehunter_flag = target_state["mulehunter_flag"] or token_state["mulehunter_flag"]
+    device_account_count = max(target_state["device_account_count"], token_state["device_account_count"])
+    if primary_state["baseline_avg_amount"] is not None:
+        baseline_avg_amount = primary_state["baseline_avg_amount"]
+    elif inflow_15m > 0 and tx_count > 0:
+        baseline_avg_amount = inflow_15m / max(tx_count, 1)
+    else:
+        baseline_avg_amount = 500.0
+    z_spike_ratio = round(payload.amount / max(baseline_avg_amount, 500.0), 4)
 
     feature_map: dict[str, float] = {
         "taint_score": float(taint_score),
@@ -1143,9 +1267,38 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
             reason_codes.append("NEW_PAYEE_INTERACTION")
             reasons.append("First-time payment to an unfamiliar payee")
 
+        sleeper_risk = 0.0
+        if tenure_days >= 365 and z_spike_ratio > 10.0:
+            sleeper_risk = 0.25
+            reason_codes.append("SLEEPER_MULE_REGIME_SPIKE")
+            reasons.append(
+                f"Dormant/aged account (tenure {int(tenure_days)}d) spiking {z_spike_ratio:.1f}x above baseline (INR {baseline_avg_amount:,.0f})"
+            )
+
+        device_risk = 0.0
+        if device_account_count >= 3:
+            device_risk = 0.25
+            reason_codes.append("SHARED_DEVICE_RENTED_MULE")
+            reasons.append(f"Payee device shared across {device_account_count} accounts (rented mule indicator)")
+
+        mulehunter_risk = 0.0
+        if mulehunter_flag:
+            mulehunter_risk = 0.30
+            reason_codes.append("MULEHUNTER_INTRA_BANK_ALERT")
+            reasons.append("Flagged by RBIH MuleHunter.ai intra-bank intelligence")
+
         heuristic_score = min(
             1.0,
-            max(taint_score, 0.70 * taint_score + velocity_risk + amount_risk + new_payee_risk),
+            max(
+                taint_score,
+                0.70 * taint_score
+                + velocity_risk
+                + amount_risk
+                + new_payee_risk
+                + sleeper_risk
+                + device_risk
+                + mulehunter_risk,
+            ),
         )
         blended_score = max(ml_risk, taint_score)
         combined = round(min(1.0, max(blended_score, heuristic_score)), 4)
@@ -1156,15 +1309,24 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
 
     if combined >= 0.75:
         risk_tier: Literal["LOW", "MEDIUM", "HIGH", "UNKNOWN"] = "HIGH"
-        cooling_off_seconds = 10
+        cooling_off_seconds = 60
+        intervention_mode: Literal["ALLOW", "COOLING_OFF_5S", "COOLING_OFF_60S_CAP"] = "COOLING_OFF_60S_CAP"
+        if payload.amount > 1000:
+            safe_amount_cap: Optional[float] = 500.0 if taint_score >= 0.85 else 1000.0
+        else:
+            safe_amount_cap = None
         action = "CHALLENGE"
-    elif combined >= 0.35:
+    elif combined >= 0.40:
         risk_tier = "MEDIUM"
-        cooling_off_seconds = 0
+        cooling_off_seconds = 8
+        intervention_mode = "COOLING_OFF_5S"
+        safe_amount_cap = 2000.0 if payload.amount > 2000 else None
         action = "WARN"
     else:
         risk_tier = "LOW"
         cooling_off_seconds = 0
+        intervention_mode = "ALLOW"
+        safe_amount_cap = None
         action = "ALLOW"
         if not reason_codes:
             reason_codes.append("LOW_VELOCITY_ESTABLISHED_COUNTERPARTY")
@@ -1191,6 +1353,11 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
         "ml_model_loaded": ml_model_bundle is not None,
         "ml_raw_prob": round(ml_raw_prob, 6) if ml_raw_prob is not None else None,
         "ml_risk": ml_risk,
+        "z_spike_ratio": z_spike_ratio,
+        "baseline_avg_amount": round(baseline_avg_amount, 2),
+        "device_account_count": device_account_count,
+        "mulehunter_flag": mulehunter_flag,
+        "tenure_days": tenure_days,
     }
 
     await broadcaster.publish(
@@ -1202,6 +1369,8 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
             "risk_score": combined,
             "risk_tier": risk_tier,
             "cooling_off_seconds": cooling_off_seconds,
+            "safe_amount_cap": safe_amount_cap,
+            "intervention_mode": intervention_mode,
             "taint_score": round(taint_score, 6),
         },
         redis_client=r,
@@ -1212,6 +1381,8 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
         risk_score=combined,
         risk_tier=risk_tier,
         cooling_off_seconds=cooling_off_seconds,
+        safe_amount_cap=safe_amount_cap,
+        intervention_mode=intervention_mode,
         latency_ms=latency_ms,
         reason_codes=reason_codes,
         graph_context=graph_context,
@@ -1223,6 +1394,93 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
         hop_distance=hops_to_flagged,
         graph_metrics=graph_metrics,
         reasons=reasons,
+    )
+
+
+@app.post("/v1/branch/revoke", response_model=BranchRevokeResponse)
+async def branch_revoke(payload: BranchRevokeRequest) -> BranchRevokeResponse:
+    r = _require_redis()
+    raw_target, pprt = _resolve_target_pprt(payload.payee)
+    timestamp_utc = datetime.now(timezone.utc).isoformat()
+
+    revoke_fields = {
+        "taint": "0.000000",
+        "taint_score": "0.000000",
+        "trust_shield": "0.950000",
+        "revoked_by_branch": payload.branch_ifsc.strip().upper(),
+        "last_revoked_at": timestamp_utc,
+    }
+    await r.hset(_node_key(pprt), mapping=revoke_fields)
+    if raw_target != pprt and await r.exists(_node_key(raw_target)):
+        await r.hset(_node_key(raw_target), mapping=revoke_fields)
+
+    last_raw = await r.lindex(AUDIT_REVOCATIONS_KEY, -1)
+    if last_raw:
+        try:
+            prev_hash = str(json.loads(last_raw).get("entry_hash", "0" * 64))
+        except Exception:
+            prev_hash = "0" * 64
+    else:
+        prev_hash = "0" * 64
+
+    entry_body = {
+        "prev_hash": prev_hash,
+        "pprt": pprt,
+        "emp_id": payload.emp_id.strip(),
+        "emp_name": payload.emp_name.strip(),
+        "branch_ifsc": payload.branch_ifsc.strip().upper(),
+        "evidence_note": payload.evidence_note.strip(),
+        "timestamp_utc": timestamp_utc,
+    }
+    entry_hash = _compute_audit_entry_hash(entry_body)
+    audit_entry = BranchAuditEntry(entry_hash=entry_hash, **entry_body)
+
+    await r.rpush(AUDIT_REVOCATIONS_KEY, json.dumps(audit_entry.model_dump()))
+    await broadcaster.publish(
+        "BRANCH_REVOCATION",
+        audit_entry.model_dump(),
+        redis_client=r,
+    )
+
+    return BranchRevokeResponse(
+        status="revoked",
+        pprt=pprt,
+        taint_score=0.0,
+        trust_shield=0.95,
+        audit_entry=audit_entry,
+    )
+
+
+@app.get("/v1/branch/audit", response_model=BranchAuditResponse)
+async def branch_audit() -> BranchAuditResponse:
+    r = _require_redis()
+    raw_entries = await r.lrange(AUDIT_REVOCATIONS_KEY, 0, -1)
+    entries: list[BranchAuditEntry] = []
+    chain_valid = True
+    expected_prev = "0" * 64
+
+    for raw in raw_entries:
+        parsed = json.loads(raw)
+        entry = BranchAuditEntry(**parsed)
+        body_for_hash = {
+            "prev_hash": entry.prev_hash,
+            "pprt": entry.pprt,
+            "emp_id": entry.emp_id,
+            "emp_name": entry.emp_name,
+            "branch_ifsc": entry.branch_ifsc,
+            "evidence_note": entry.evidence_note,
+            "timestamp_utc": entry.timestamp_utc,
+        }
+        recomputed = _compute_audit_entry_hash(body_for_hash)
+        if entry.prev_hash != expected_prev or entry.entry_hash != recomputed:
+            chain_valid = False
+        expected_prev = entry.entry_hash
+        entries.append(entry)
+
+    return BranchAuditResponse(
+        count=len(entries),
+        chain_valid=chain_valid,
+        entries=entries,
     )
 
 

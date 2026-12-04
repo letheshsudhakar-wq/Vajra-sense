@@ -82,12 +82,13 @@ def run_replay(base_url: str, pause: float = PAUSE_SECONDS) -> None:
         victim_pprt, _ = derive_pprt_via_oprf(client, "victim.elder@oksbi")
         mule_a_pprt, _ = derive_pprt_via_oprf(client, "mule.alpha@upi")
         mule_b_pprt, mule_b_eval_ms = derive_pprt_via_oprf(client, "mule.b@upi")
+        sleeper_pprt, sleeper_eval_ms = derive_pprt_via_oprf(client, "sleeper.mule@upi")
         bank3_payer_pprt, _ = derive_pprt_via_oprf(client, "customer.meera@okhdfcbank")
 
         now_ts = int(time.time())
 
         # Step 1: Legitimate Merchant Payment (Trust Shield)
-        print(f"\n{BOLD}{CYAN}[STEP 1/4] Legitimate Merchant Payment: customer.ravi@okicici -> kirana.store@upi (INR 450){RESET}")
+        print(f"\n{BOLD}{CYAN}[STEP 1/6] Legitimate Merchant Payment: customer.ravi@okicici -> kirana.store@upi (INR 450){RESET}")
         t_score1 = time.perf_counter()
         score1 = client.post(
             "/v1/risk/score",
@@ -113,13 +114,13 @@ def run_replay(base_url: str, pause: float = PAUSE_SECONDS) -> None:
         print(f"  src_pprt        : {DIM}{_short_pprt(ravi_pprt)}{RESET} (OPRF {ravi_eval_ms:.2f} ms)")
         print(f"  dst_pprt        : {DIM}{_short_pprt(kirana_pprt)}{RESET} (OPRF {kirana_eval_ms:.2f} ms)")
         print(f"  risk_tier       : {BOLD}{c1}{s1['risk_tier']}{RESET} (score={s1['risk_score']:.4f}, taint={s1['graph_context']['taint_score']:.2f})")
-        print(f"  cooling_off     : {s1['cooling_off_seconds']}s")
+        print(f"  intervention    : {s1['intervention_mode']} (cooling_off={s1['cooling_off_seconds']}s, safe_cap={s1['safe_amount_cap']})")
         print(f"  latency_ms      : {s1['latency_ms']:.2f} ms (HTTP {s1_http_ms:.1f} ms)")
         print(f"  reason_codes    : {s1['reason_codes']}")
         time.sleep(pause)
 
         # Step 2: Hop 1 (Victim -> Mule Account A at Bank 1)
-        print(f"\n{BOLD}{YELLOW}[STEP 2/4] Hop 1 (Victim -> Mule A @ Bank 1): victim.elder@oksbi -> mule.alpha@upi (INR 48,500){RESET}")
+        print(f"\n{BOLD}{YELLOW}[STEP 2/6] Hop 1 (Victim -> Mule A @ Bank 1): victim.elder@oksbi -> mule.alpha@upi (INR 48,500){RESET}")
         t_h1 = time.perf_counter()
         hop1 = client.post(
             "/v1/tx/ingest",
@@ -142,7 +143,7 @@ def run_replay(base_url: str, pause: float = PAUSE_SECONDS) -> None:
         time.sleep(pause)
 
         # Step 3: Hop 2 (Rapid Passthrough -> Mule B at Bank 2)
-        print(f"\n{BOLD}{YELLOW}[STEP 3/4] Hop 2 (Rapid Passthrough -> Mule B @ Bank 2): mule.alpha@upi -> mule.b@upi (INR 47,000){RESET}")
+        print(f"\n{BOLD}{YELLOW}[STEP 3/6] Hop 2 (Rapid Passthrough -> Mule B @ Bank 2): mule.alpha@upi -> mule.b@upi (INR 47,000){RESET}")
         t_h2 = time.perf_counter()
         hop2 = client.post(
             "/v1/tx/ingest",
@@ -163,7 +164,7 @@ def run_replay(base_url: str, pause: float = PAUSE_SECONDS) -> None:
         time.sleep(pause)
 
         # Step 4: Hop 3 (Pre-Payment Interception at Bank 3)
-        print(f"\n{BOLD}{RED}[STEP 4/4] Hop 3 (Pre-Payment Interception @ Bank 3): customer -> mule.b@upi (INR 25,000){RESET}")
+        print(f"\n{BOLD}{RED}[STEP 4/6] Hop 3 (Pre-Payment Interception @ Bank 3): customer -> mule.b@upi (INR 25,000){RESET}")
         t_score4 = time.perf_counter()
         score4 = client.post(
             "/v1/risk/score",
@@ -176,9 +177,49 @@ def run_replay(base_url: str, pause: float = PAUSE_SECONDS) -> None:
         print(f"  src_pprt        : {DIM}{_short_pprt(bank3_payer_pprt)}{RESET}")
         print(f"  dst_pprt        : {DIM}{_short_pprt(mule_b_pprt)}{RESET} (OPRF {mule_b_eval_ms:.2f} ms)")
         print(f"  risk_tier       : {BOLD}{c4}{s4['risk_tier']}{RESET} (score={s4['risk_score']:.4f}, taint={s4['graph_context']['taint_score']:.2f})")
-        print(f"  cooling_off     : {BOLD}{RED}{s4['cooling_off_seconds']}s PRE-PIN INTERVENTION TRIGGERED{RESET}")
+        print(f"  intervention    : {BOLD}{RED}{s4['intervention_mode']} ({s4['cooling_off_seconds']}s buffer, safe_cap=INR {s4['safe_amount_cap']}){RESET}")
         print(f"  latency_ms      : {s4['latency_ms']:.2f} ms (HTTP {s4_http_ms:.1f} ms)")
         print(f"  reason_codes    : {s4['reason_codes']}")
+        time.sleep(pause)
+
+        # Step 5: Sleeper Mule Z-Score + Shared Device Detection
+        print(f"\n{BOLD}{RED}[STEP 5/6] Sleeper Mule D Regime Spike: customer -> sleeper.mule@upi (INR 7,500 vs INR 350 baseline){RESET}")
+        t_score5 = time.perf_counter()
+        score5 = client.post(
+            "/v1/risk/score",
+            json={"src_pprt": bank3_payer_pprt, "dst_pprt": sleeper_pprt, "amount": 7500.0, "ts": now_ts},
+        )
+        score5.raise_for_status()
+        s5 = score5.json()
+        s5_http_ms = (time.perf_counter() - t_score5) * 1000.0
+        c5 = _tier_color(s5["risk_tier"])
+        print(f"  dst_pprt        : {DIM}{_short_pprt(sleeper_pprt)}{RESET} (OPRF {sleeper_eval_ms:.2f} ms)")
+        print(f"  risk_tier       : {BOLD}{c5}{s5['risk_tier']}{RESET} (score={s5['risk_score']:.4f}, z_spike={s5['graph_metrics']['z_spike_ratio']}x)")
+        print(f"  intervention    : {BOLD}{RED}{s5['intervention_mode']} ({s5['cooling_off_seconds']}s buffer, safe_cap=INR {s5['safe_amount_cap']}){RESET}")
+        print(f"  latency_ms      : {s5['latency_ms']:.2f} ms (HTTP {s5_http_ms:.1f} ms)")
+        print(f"  reason_codes    : {s5['reason_codes']}")
+        time.sleep(pause)
+
+        # Step 6: Tamper-Evident Branch Revocation + Audit Log Verification
+        print(f"\n{BOLD}{CYAN}[STEP 6/6] DPIP Branch Revocation & Hash-Chained Audit: sleeper.mule@upi{RESET}")
+        rev_resp = client.post(
+            "/v1/branch/revoke",
+            json={
+                "payee": "sleeper.mule@upi",
+                "emp_id": "BM-4091",
+                "emp_name": "Anita Deshmukh",
+                "branch_ifsc": "SBIN0004091",
+                "evidence_note": "In-branch KYC re-verified; genuine salary credit spike confirmed.",
+            },
+        )
+        rev_resp.raise_for_status()
+        rev = rev_resp.json()
+        audit_resp = client.get("/v1/branch/audit")
+        audit_resp.raise_for_status()
+        audit = audit_resp.json()
+        print(f"  revoked_pprt    : {DIM}{_short_pprt(rev['pprt'])}{RESET}")
+        print(f"  updated_state   : taint={rev['taint_score']}, trust_shield={rev['trust_shield']}")
+        print(f"  entry_hash      : {DIM}{rev['audit_entry']['entry_hash'][:24]}...{RESET} (chain_valid={audit['chain_valid']}, count={audit['count']})")
 
         # Snapshot check
         graph_resp = client.get("/v1/graph")
