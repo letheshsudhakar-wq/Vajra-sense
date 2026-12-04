@@ -682,7 +682,13 @@ def _tx_key(tx_id: str) -> str:
 
 
 def _derive_oprf_token(identifier: str, scalar: Optional[bytes] = None) -> str:
-    active_scalar = scalar if scalar is not None else oprf_scalar
+    global oprf_scalar
+    if scalar is not None:
+        active_scalar = scalar
+    else:
+        if not oprf_scalar and OPRF_SECRET_KEY_RAW:
+            oprf_scalar = _load_oprf_scalar(OPRF_SECRET_KEY_RAW)
+        active_scalar = oprf_scalar
     msg = identifier.strip().lower().encode("utf-8")
     point = oprf_hash_to_group(msg)
     evaluated = _point_scalarmult(active_scalar, point)
@@ -982,9 +988,7 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
 
     raw_target = (payload.dst_pprt or payload.payee or "").strip()
     is_hex_pprt = len(raw_target) == 128 and all(c in "0123456789abcdefABCDEF" for c in raw_target)
-    if payload.dst_pprt:
-        dst_pprt = payload.dst_pprt.strip().lower()
-    elif payload.oprf_token:
+    if payload.oprf_token:
         dst_pprt = payload.oprf_token.strip().lower()
     elif is_hex_pprt:
         dst_pprt = raw_target.lower()
