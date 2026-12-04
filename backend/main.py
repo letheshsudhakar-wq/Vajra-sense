@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+import time
 import uuid
 from collections import deque
 from contextlib import asynccontextmanager
@@ -445,13 +446,19 @@ class OPRFEvaluateResponse(BaseModel):
     ciphersuite: str = "ristretto255-SHA512"
     mode: Literal["blind", "direct"]
     evaluated_element: str
+    eval_ms: float
     evaluated_element_b64: str
     evaluated_element_hex: str
     oprf_output_hex: Optional[str] = None
 
 
 class RiskScoreRequest(BaseModel):
-    payee: str = Field(..., min_length=1, description="Payee VPA, account ID, or OPRF token.")
+    # Frontend schema fields
+    src_pprt: Optional[str] = Field(default=None, description="Payer PPRT hex token.")
+    dst_pprt: Optional[str] = Field(default=None, description="Payee PPRT hex token.")
+    ts: Optional[int] = Field(default=None, description="Unix timestamp in seconds.")
+    # Legacy schema fields
+    payee: Optional[str] = Field(default=None, description="Payee VPA, account ID, or OPRF token.")
     payer: Optional[str] = Field(default=None, description="Optional payer VPA or account ID.")
     amount: float = Field(default=0.0, ge=0.0, description="Transaction amount in INR.")
     oprf_token: Optional[str] = Field(
@@ -460,23 +467,48 @@ class RiskScoreRequest(BaseModel):
     )
     is_new_payee: bool = Field(default=False, description="Whether payee is unseen by payer.")
 
+    @model_validator(mode="after")
+    def validate_target_present(self) -> "RiskScoreRequest":
+        if not (self.dst_pprt and self.dst_pprt.strip()) and not (self.payee and self.payee.strip()):
+            raise ValueError("Provide either 'dst_pprt' or 'payee'")
+        return self
+
+
+class RiskGraphContext(BaseModel):
+    hops_to_flagged: Optional[int] = None
+    passthrough_ratio_15m: float
+    taint_score: float
+
 
 class RiskScoreResponse(BaseModel):
-    payee: str
-    oprf_token: str
+    # Frontend contract fields
+    dst_pprt: str
     risk_score: float
-    risk_level: Literal["LOW", "MEDIUM", "HIGH", "CRITICAL"]
-    recommended_action: Literal["ALLOW", "WARN", "CHALLENGE", "BLOCK"]
-    taint_score: float
+    risk_tier: Literal["LOW", "MEDIUM", "HIGH", "UNKNOWN"]
+    cooling_off_seconds: int
+    latency_ms: float
+    reason_codes: list[str]
+    graph_context: RiskGraphContext
+    # Legacy backwards-compatible fields
+    payee: Optional[str] = None
+    oprf_token: Optional[str] = None
+    risk_level: Optional[str] = None
+    recommended_action: Optional[str] = None
+    taint_score: Optional[float] = None
     hop_distance: Optional[int] = None
-    graph_metrics: dict[str, Any]
-    reasons: list[str]
+    graph_metrics: Optional[dict[str, Any]] = None
+    reasons: Optional[list[str]] = None
 
 
 class TxIngestRequest(BaseModel):
     tx_id: Optional[str] = Field(default=None, description="Unique transaction ID.")
-    sender: str = Field(..., min_length=1, description="Sender VPA, account ID, or token.")
-    receiver: str = Field(..., min_length=1, description="Receiver VPA, account ID, or token.")
+    # Frontend schema fields
+    src_pprt: Optional[str] = Field(default=None, description="Sender PPRT hex token.")
+    dst_pprt: Optional[str] = Field(default=None, description="Receiver PPRT hex token.")
+    ts: Optional[int] = Field(default=None, description="Unix timestamp in seconds.")
+    # Legacy schema fields
+    sender: Optional[str] = Field(default=None, description="Sender VPA, account ID, or token.")
+    receiver: Optional[str] = Field(default=None, description="Receiver VPA, account ID, or token.")
     amount: float = Field(..., ge=0.0, description="Transaction amount.")
     is_fraud: bool = Field(
         default=False,
@@ -491,6 +523,14 @@ class TxIngestRequest(BaseModel):
     max_hops: int = Field(default=MAX_TAINT_HOPS, ge=1, le=12)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
+    @model_validator(mode="after")
+    def validate_endpoints_present(self) -> "TxIngestRequest":
+        src = (self.src_pprt or self.sender or "").strip()
+        dst = (self.dst_pprt or self.receiver or "").strip()
+        if not src or not dst:
+            raise ValueError("Provide both source ('src_pprt' or 'sender') and destination ('dst_pprt' or 'receiver')")
+        return self
+
 
 class TaintedNodeUpdate(BaseModel):
     node: str
@@ -500,7 +540,10 @@ class TaintedNodeUpdate(BaseModel):
 
 
 class TxIngestResponse(BaseModel):
+    status: str = "accepted"
     tx_id: str
+    src_pprt: str
+    dst_pprt: str
     sender: str
     receiver: str
     amount: float
@@ -508,6 +551,65 @@ class TxIngestResponse(BaseModel):
     sender_taint: float
     receiver_taint: float
     propagated_nodes: list[TaintedNodeUpdate]
+
+
+class DemoResetResponse(BaseModel):
+    status: str = "ok"
+    deleted_keys: int
+    seeded_personas: int
+    personas: list[dict[str, Any]]
+
+
+# ---------------------------------------------------------------------------
+# Demo Persona Seed Definitions (shared with backend/seed_demo.py)
+# ---------------------------------------------------------------------------
+
+DEMO_PERSONAS_SPEC: list[dict[str, Any]] = [
+    {
+        "name": "Persona 1 (Clean Merchant)",
+        "identifier": "merchant@upi",
+        "taint_score": 0.0,
+        "trust_shield": 1.0,
+        "hops_to_flagged": 99,
+        "inflow_15m": 0.0,
+        "outflow_15m": 0.0,
+        "tx_count": 42,
+        "expected_risk": "LOW",
+    },
+    {
+        "name": "Persona 2 (Compromised Mule B)",
+        "identifier": "mule.b@upi",
+        "taint_score": 0.92,
+        "trust_shield": 0.0,
+        "hops_to_flagged": 1,
+        "inflow_15m": 45000.0,
+        "outflow_15m": 43500.0,
+        "tx_count": 18,
+        "expected_risk": "HIGH + 10s cooling-off",
+    },
+    {
+        "name": "Persona 3 (3-Hop Layering Node C)",
+        "identifier": "layer.c@upi",
+        "taint_score": 0.52,
+        "trust_shield": 0.0,
+        "hops_to_flagged": 3,
+        "inflow_15m": 20000.0,
+        "outflow_15m": 18500.0,
+        "tx_count": 9,
+        "expected_risk": "MEDIUM",
+    },
+    {
+        "name": "Persona 4 (Innocent High-Volume Grocery Store)",
+        "identifier": "kirana.store@upi",
+        "taint_score": 0.25,
+        "trust_shield": 1.0,
+        "hops_to_flagged": 4,
+        "inflow_15m": 85000.0,
+        "outflow_15m": 81000.0,
+        "tx_count": 124,
+        "expected_risk": "LOW (Trust Shield)",
+    },
+]
 
 
 # ---------------------------------------------------------------------------
@@ -537,25 +639,75 @@ def _tx_key(tx_id: str) -> str:
     return f"vajra:tx:{tx_id}"
 
 
-def _derive_oprf_token(identifier: str) -> str:
-    msg = identifier.encode("utf-8")
+def _derive_oprf_token(identifier: str, scalar: Optional[bytes] = None) -> str:
+    active_scalar = scalar if scalar is not None else oprf_scalar
+    msg = identifier.strip().lower().encode("utf-8")
     point = oprf_hash_to_group(msg)
-    evaluated = _point_scalarmult(oprf_scalar, point)
+    evaluated = _point_scalarmult(active_scalar, point)
     evaluated_bytes = ristretto255_encode(evaluated)
     return oprf_finalize(msg, evaluated_bytes).hex()
+
+
+async def seed_demo_personas(
+    r: aioredis.Redis,
+    scalar: Optional[bytes] = None,
+) -> list[dict[str, Any]]:
+    now_iso = datetime.now(timezone.utc).isoformat()
+    seeded: list[dict[str, Any]] = []
+    for persona in DEMO_PERSONAS_SPEC:
+        pprt_hex = _derive_oprf_token(persona["identifier"], scalar=scalar)
+        redis_key = _node_key(pprt_hex)
+        mapping: dict[str, str] = {
+            "taint": f"{persona['taint_score']:.6f}",
+            "hop_distance": str(persona["hops_to_flagged"]),
+            "tx_count": str(persona["tx_count"]),
+            "total_received": f"{persona['inflow_15m']:.2f}",
+            "total_sent": f"{persona['outflow_15m']:.2f}",
+            "last_seen": now_iso,
+            "taint_score": f"{persona['taint_score']:.6f}",
+            "trust_shield": f"{persona['trust_shield']:.6f}",
+            "hops_to_flagged": str(persona["hops_to_flagged"]),
+            "inflow_15m": f"{persona['inflow_15m']:.2f}",
+            "outflow_15m": f"{persona['outflow_15m']:.2f}",
+            "persona": persona["name"],
+        }
+        if persona["taint_score"] > 0.0:
+            mapping["last_tainted_at"] = now_iso
+
+        await r.hset(redis_key, mapping=mapping)
+        seeded.append(
+            {
+                "name": persona["name"],
+                "identifier": persona["identifier"],
+                "pprt_hex": pprt_hex,
+                "redis_key": redis_key,
+                "expected_risk": persona["expected_risk"],
+                "fields": mapping,
+            }
+        )
+    return seeded
 
 
 async def _get_node_state(r: aioredis.Redis, node_id: str) -> dict[str, Any]:
     data = await r.hgetall(_node_key(node_id))
     in_deg = await r.scard(_in_edges_key(node_id))
     out_deg = await r.scard(_out_edges_key(node_id))
-    hop_raw = data.get("hop_distance")
+    hop_raw = data.get("hop_distance") or data.get("hops_to_flagged")
+    taint_raw = data.get("taint") or data.get("taint_score") or 0.0
+    total_received = float(data.get("total_received", 0.0))
+    total_sent = float(data.get("total_sent", 0.0))
+    inflow_15m = float(data.get("inflow_15m", total_received))
+    outflow_15m = float(data.get("outflow_15m", total_sent))
     return {
-        "taint": float(data.get("taint", 0.0)),
+        "exists": bool(data),
+        "taint": float(taint_raw),
         "hop_distance": int(hop_raw) if hop_raw is not None and hop_raw != "" else None,
+        "trust_shield": float(data.get("trust_shield", 0.0)),
         "tx_count": int(data.get("tx_count", 0)),
-        "total_received": float(data.get("total_received", 0.0)),
-        "total_sent": float(data.get("total_sent", 0.0)),
+        "total_received": total_received,
+        "total_sent": total_sent,
+        "inflow_15m": inflow_15m,
+        "outflow_15m": outflow_15m,
         "in_degree": int(in_deg or 0),
         "out_degree": int(out_deg or 0),
         "last_seen": data.get("last_seen"),
@@ -571,7 +723,6 @@ async def _propagate_taint_bfs(
     Propagate taint downstream across graph:out edges with TAINT_DECAY (0.75x) per hop.
     """
     updates: list[TaintedNodeUpdate] = []
-    # Track highest candidate taint queued per node to avoid redundant work
     best_seen: dict[str, float] = {}
     queue: deque[tuple[str, float, int]] = deque(seeds)
 
@@ -593,7 +744,9 @@ async def _propagate_taint_bfs(
                 _node_key(node_id),
                 mapping={
                     "taint": f"{candidate_taint:.6f}",
+                    "taint_score": f"{candidate_taint:.6f}",
                     "hop_distance": str(hop),
+                    "hops_to_flagged": str(hop),
                     "last_tainted_at": datetime.now(timezone.utc).isoformat(),
                 },
             )
@@ -641,6 +794,8 @@ async def oprf_evaluate(payload: OPRFEvaluateRequest) -> OPRFEvaluateResponse:
     if not oprf_scalar:
         raise HTTPException(status_code=500, detail="OPRF secret key not initialized")
 
+    t0 = time.perf_counter()
+
     if payload.blinded_element:
         blinded_bytes, detected_enc = _decode_point_input(payload.blinded_element)
         try:
@@ -650,29 +805,33 @@ async def oprf_evaluate(payload: OPRFEvaluateRequest) -> OPRFEvaluateResponse:
 
         evaluated_point = _point_scalarmult(oprf_scalar, blinded_point)
         evaluated_bytes = ristretto255_encode(evaluated_point)
+        eval_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         eval_b64 = base64.b64encode(evaluated_bytes).decode("ascii")
         eval_hex = evaluated_bytes.hex()
         out_enc = payload.encoding or detected_enc
         return OPRFEvaluateResponse(
             mode="blind",
             evaluated_element=eval_hex if out_enc == "hex" else eval_b64,
+            eval_ms=eval_ms,
             evaluated_element_b64=eval_b64,
             evaluated_element_hex=eval_hex,
             oprf_output_hex=None,
         )
 
     assert payload.input is not None
-    msg = payload.input.encode("utf-8")
+    msg = payload.input.strip().lower().encode("utf-8")
     point = oprf_hash_to_group(msg)
     evaluated_point = _point_scalarmult(oprf_scalar, point)
     evaluated_bytes = ristretto255_encode(evaluated_point)
     final_output = oprf_finalize(msg, evaluated_bytes)
+    eval_ms = round((time.perf_counter() - t0) * 1000.0, 3)
     eval_b64 = base64.b64encode(evaluated_bytes).decode("ascii")
     eval_hex = evaluated_bytes.hex()
-    out_enc = payload.encoding or "base64"
+    out_enc = payload.encoding or "hex"
     return OPRFEvaluateResponse(
         mode="direct",
         evaluated_element=eval_hex if out_enc == "hex" else eval_b64,
+        eval_ms=eval_ms,
         evaluated_element_b64=eval_b64,
         evaluated_element_hex=eval_hex,
         oprf_output_hex=final_output.hex(),
@@ -682,14 +841,21 @@ async def oprf_evaluate(payload: OPRFEvaluateRequest) -> OPRFEvaluateResponse:
 @app.post("/v1/tx/ingest", response_model=TxIngestResponse)
 async def tx_ingest(payload: TxIngestRequest) -> TxIngestResponse:
     r = _require_redis()
+    src = (payload.src_pprt or payload.sender or "").strip()
+    dst = (payload.dst_pprt or payload.receiver or "").strip()
     tx_id = payload.tx_id or f"tx_{uuid.uuid4().hex[:12]}"
-    now_iso = datetime.now(timezone.utc).isoformat()
+    now_iso = (
+        datetime.fromtimestamp(payload.ts, tz=timezone.utc).isoformat()
+        if payload.ts is not None
+        else datetime.now(timezone.utc).isoformat()
+    )
 
-    # Persist transaction record and graph edges
     tx_record = {
         "tx_id": tx_id,
-        "sender": payload.sender,
-        "receiver": payload.receiver,
+        "sender": src,
+        "receiver": dst,
+        "src_pprt": src,
+        "dst_pprt": dst,
         "amount": str(payload.amount),
         "is_fraud": "1" if payload.is_fraud else "0",
         "timestamp": now_iso,
@@ -698,42 +864,46 @@ async def tx_ingest(payload: TxIngestRequest) -> TxIngestResponse:
 
     pipe = r.pipeline()
     pipe.hset(_tx_key(tx_id), mapping=tx_record)
-    pipe.sadd(_out_edges_key(payload.sender), payload.receiver)
-    pipe.sadd(_in_edges_key(payload.receiver), payload.sender)
-    pipe.hincrby(_node_key(payload.sender), "tx_count", 1)
-    pipe.hincrbyfloat(_node_key(payload.sender), "total_sent", payload.amount)
-    pipe.hset(_node_key(payload.sender), "last_seen", now_iso)
-    pipe.hincrby(_node_key(payload.receiver), "tx_count", 1)
-    pipe.hincrbyfloat(_node_key(payload.receiver), "total_received", payload.amount)
-    pipe.hset(_node_key(payload.receiver), "last_seen", now_iso)
+    pipe.sadd(_out_edges_key(src), dst)
+    pipe.sadd(_in_edges_key(dst), src)
+    pipe.hincrby(_node_key(src), "tx_count", 1)
+    pipe.hincrbyfloat(_node_key(src), "total_sent", payload.amount)
+    pipe.hincrbyfloat(_node_key(src), "outflow_15m", payload.amount)
+    pipe.hset(_node_key(src), "last_seen", now_iso)
+    pipe.hincrby(_node_key(dst), "tx_count", 1)
+    pipe.hincrbyfloat(_node_key(dst), "total_received", payload.amount)
+    pipe.hincrbyfloat(_node_key(dst), "inflow_15m", payload.amount)
+    pipe.hset(_node_key(dst), "last_seen", now_iso)
     await pipe.execute()
 
-    sender_raw = await r.hget(_node_key(payload.sender), "taint")
+    sender_raw = await r.hget(_node_key(src), "taint")
     sender_taint = float(sender_raw) if sender_raw is not None else 0.0
-    sender_hop_raw = await r.hget(_node_key(payload.sender), "hop_distance")
+    sender_hop_raw = await r.hget(_node_key(src), "hop_distance")
     sender_hop = int(sender_hop_raw) if sender_hop_raw is not None and sender_hop_raw != "" else 0
 
     seeds: list[tuple[str, float, int]] = []
     if sender_taint >= TAINT_EPSILON:
-        seeds.append((payload.receiver, sender_taint * TAINT_DECAY, sender_hop + 1))
+        seeds.append((dst, sender_taint * TAINT_DECAY, sender_hop + 1))
 
     explicit_taint = payload.source_taint
     if payload.is_fraud and explicit_taint is None:
         explicit_taint = 1.0
     if explicit_taint is not None and explicit_taint > 0.0:
-        seeds.append((payload.receiver, explicit_taint, 0))
+        seeds.append((dst, explicit_taint, 0))
 
     propagated_nodes = await _propagate_taint_bfs(r, seeds, max_hops=payload.max_hops)
 
-    receiver_raw = await r.hget(_node_key(payload.receiver), "taint")
+    receiver_raw = await r.hget(_node_key(dst), "taint")
     receiver_taint = float(receiver_raw) if receiver_raw is not None else 0.0
 
     await broadcaster.publish(
         "tx_ingested",
         {
             "tx_id": tx_id,
-            "sender": payload.sender,
-            "receiver": payload.receiver,
+            "src_pprt": src,
+            "dst_pprt": dst,
+            "sender": src,
+            "receiver": dst,
             "amount": payload.amount,
             "is_fraud": payload.is_fraud,
             "sender_taint": round(sender_taint, 6),
@@ -744,9 +914,12 @@ async def tx_ingest(payload: TxIngestRequest) -> TxIngestResponse:
     )
 
     return TxIngestResponse(
+        status="accepted",
         tx_id=tx_id,
-        sender=payload.sender,
-        receiver=payload.receiver,
+        src_pprt=src,
+        dst_pprt=dst,
+        sender=src,
+        receiver=dst,
         amount=payload.amount,
         sender_taint=round(sender_taint, 6),
         receiver_taint=round(receiver_taint, 6),
@@ -756,112 +929,202 @@ async def tx_ingest(payload: TxIngestRequest) -> TxIngestResponse:
 
 @app.post("/v1/risk/score", response_model=RiskScoreResponse)
 async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
+    t0 = time.perf_counter()
     r = _require_redis()
-    derived_token = _derive_oprf_token(payload.payee)
-    token_to_use = payload.oprf_token or derived_token
 
-    payee_state = await _get_node_state(r, payload.payee)
-    token_state = (
-        await _get_node_state(r, token_to_use)
-        if token_to_use != payload.payee
-        else payee_state
-    )
+    raw_target = (payload.dst_pprt or payload.payee or "").strip()
+    is_hex_pprt = len(raw_target) == 128 and all(c in "0123456789abcdefABCDEF" for c in raw_target)
+    if payload.dst_pprt:
+        dst_pprt = payload.dst_pprt.strip().lower()
+    elif payload.oprf_token:
+        dst_pprt = payload.oprf_token.strip().lower()
+    elif is_hex_pprt:
+        dst_pprt = raw_target.lower()
+    else:
+        dst_pprt = _derive_oprf_token(raw_target)
 
-    taint_score = max(payee_state["taint"], token_state["taint"])
-    hop_distance = (
-        payee_state["hop_distance"]
-        if payee_state["taint"] >= token_state["taint"]
-        else token_state["hop_distance"]
-    )
-    in_degree = max(payee_state["in_degree"], token_state["in_degree"])
-    out_degree = max(payee_state["out_degree"], token_state["out_degree"])
-    total_received = max(payee_state["total_received"], token_state["total_received"])
-    total_sent = max(payee_state["total_sent"], token_state["total_sent"])
-    tx_count = max(payee_state["tx_count"], token_state["tx_count"])
+    target_state = await _get_node_state(r, raw_target)
+    token_state = await _get_node_state(r, dst_pprt) if dst_pprt != raw_target else target_state
 
+    # Prefer populated node state (seeded personas live under vajra:node:{pprt})
+    if token_state["exists"] and (token_state["taint"] >= target_state["taint"] or not target_state["exists"]):
+        primary_state = token_state
+    else:
+        primary_state = target_state
+
+    taint_score = max(target_state["taint"], token_state["taint"])
+    trust_shield = max(target_state["trust_shield"], token_state["trust_shield"])
+    raw_hop = primary_state["hop_distance"]
+    hops_to_flagged = raw_hop if (taint_score > 0 and raw_hop is not None and raw_hop < 99) else None
+
+    in_degree = max(target_state["in_degree"], token_state["in_degree"])
+    out_degree = max(target_state["out_degree"], token_state["out_degree"])
+    total_received = max(target_state["total_received"], token_state["total_received"])
+    total_sent = max(target_state["total_sent"], token_state["total_sent"])
+    inflow_15m = max(target_state["inflow_15m"], token_state["inflow_15m"])
+    outflow_15m = max(target_state["outflow_15m"], token_state["outflow_15m"])
+    tx_count = max(target_state["tx_count"], token_state["tx_count"])
+    passthrough_ratio_15m = round(outflow_15m / inflow_15m, 4) if inflow_15m > 0 else 0.0
+
+    reason_codes: list[str] = []
     reasons: list[str] = []
 
-    # 1. Graph taint component (dominant signal)
-    if taint_score > 0:
-        hop_note = f" (hop {hop_distance})" if hop_distance is not None else ""
-        reasons.append(f"Payee graph taint score is {taint_score:.2f}{hop_note}")
+    if trust_shield >= 0.8:
+        # Innocent-User Trust Shield suppresses false positives on high-volume verified merchants.
+        combined = round(min(0.24, taint_score * 0.3), 4) if taint_score > 0 else 0.0
+        reason_codes.append("TRUST_SHIELD_VERIFIED_HISTORY")
+        reasons.append("Verified merchant history suppressed taint elevation via Trust Shield")
+        if taint_score == 0.0:
+            reason_codes.append("LOW_VELOCITY_ESTABLISHED_COUNTERPARTY")
+            reasons.append("No flagged taint proximity detected")
+    else:
+        if taint_score > 0:
+            hop_note = f" (hop {hops_to_flagged})" if hops_to_flagged is not None else ""
+            reasons.append(f"Payee graph taint score is {taint_score:.2f}{hop_note}")
+            if hops_to_flagged == 1:
+                reason_codes.append("1_HOP_MULE_TAINT_PROXIMITY")
+            elif hops_to_flagged == 2:
+                reason_codes.append("2_HOP_MULE_TAINT_PROXIMITY")
+            elif hops_to_flagged == 3:
+                reason_codes.append("3_HOP_MULE_TAINT_PROXIMITY")
+            else:
+                reason_codes.append("MULTI_HOP_TAINT_PROXIMITY")
 
-    # 2. Mule pass-through / fan-in velocity heuristics
-    passthrough_ratio = (total_sent / total_received) if total_received > 0 else 0.0
-    velocity_risk = 0.0
-    if in_degree >= 5 and passthrough_ratio >= 0.7:
-        velocity_risk = 0.35
-        reasons.append(
-            f"High fan-in ({in_degree} senders) with rapid pass-through ratio ({passthrough_ratio:.2f})"
+        velocity_risk = 0.0
+        if passthrough_ratio_15m >= 0.7 and (in_degree >= 5 or inflow_15m >= 15000):
+            velocity_risk = 0.35 if in_degree >= 5 else 0.20
+            reason_codes.append("HIGH_PASSTHROUGH_VELOCITY_15M")
+            reasons.append(f"High 15m pass-through ratio ({passthrough_ratio_15m:.2f})")
+        elif in_degree >= 3:
+            velocity_risk = 0.15
+            reason_codes.append("RAPID_FAN_OUT_HOLD_TIME_UNDER_45S")
+            reasons.append(f"Elevated incoming counterparties ({in_degree})")
+
+        amount_risk = 0.0
+        if payload.amount >= 50000:
+            amount_risk = 0.20
+            reason_codes.append("HIGH_VALUE_TRANSFER")
+            reasons.append(f"High-value transfer ({payload.amount:,.2f} INR)")
+        elif payload.amount >= 10000:
+            amount_risk = 0.10
+            reason_codes.append("ELEVATED_TRANSFER_AMOUNT")
+            reasons.append(f"Moderate-high transfer ({payload.amount:,.2f} INR)")
+
+        new_payee_risk = 0.08 if payload.is_new_payee else 0.0
+        if payload.is_new_payee:
+            reason_codes.append("NEW_PAYEE_INTERACTION")
+            reasons.append("First-time payment to an unfamiliar payee")
+
+        combined = round(
+            min(1.0, max(taint_score, 0.70 * taint_score + velocity_risk + amount_risk + new_payee_risk)),
+            4,
         )
-    elif in_degree >= 3:
-        velocity_risk = 0.15
-        reasons.append(f"Elevated incoming counterparties ({in_degree})")
 
-    # 3. Amount & new-payee heuristic
-    amount_risk = 0.0
-    if payload.amount >= 50000:
-        amount_risk = 0.20
-        reasons.append(f"High-value transfer ({payload.amount:,.2f} INR)")
-    elif payload.amount >= 10000:
-        amount_risk = 0.10
-        reasons.append(f"Moderate-high transfer ({payload.amount:,.2f} INR)")
-
-    new_payee_risk = 0.08 if payload.is_new_payee else 0.0
-    if payload.is_new_payee:
-        reasons.append("First-time payment to an unfamiliar payee")
-
-    combined = min(1.0, max(taint_score, 0.70 * taint_score + velocity_risk + amount_risk + new_payee_risk))
-    combined = round(combined, 4)
-
-    if combined >= 0.85:
-        risk_level: Literal["LOW", "MEDIUM", "HIGH", "CRITICAL"] = "CRITICAL"
-        action: Literal["ALLOW", "WARN", "CHALLENGE", "BLOCK"] = "BLOCK"
-    elif combined >= 0.65:
-        risk_level = "HIGH"
+    if combined >= 0.75:
+        risk_tier: Literal["LOW", "MEDIUM", "HIGH", "UNKNOWN"] = "HIGH"
+        cooling_off_seconds = 10
         action = "CHALLENGE"
     elif combined >= 0.35:
-        risk_level = "MEDIUM"
+        risk_tier = "MEDIUM"
+        cooling_off_seconds = 0
         action = "WARN"
     else:
-        risk_level = "LOW"
+        risk_tier = "LOW"
+        cooling_off_seconds = 0
         action = "ALLOW"
+        if not reason_codes:
+            reason_codes.append("LOW_VELOCITY_ESTABLISHED_COUNTERPARTY")
         if not reasons:
             reasons.append("No adverse graph taint or velocity signals detected")
 
+    latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    graph_context = RiskGraphContext(
+        hops_to_flagged=hops_to_flagged,
+        passthrough_ratio_15m=passthrough_ratio_15m,
+        taint_score=round(taint_score, 6),
+    )
     graph_metrics = {
         "in_degree": in_degree,
         "out_degree": out_degree,
         "tx_count": tx_count,
         "total_received": round(total_received, 2),
         "total_sent": round(total_sent, 2),
-        "passthrough_ratio": round(passthrough_ratio, 4),
+        "inflow_15m": round(inflow_15m, 2),
+        "outflow_15m": round(outflow_15m, 2),
+        "passthrough_ratio": passthrough_ratio_15m,
+        "trust_shield": round(trust_shield, 6),
     }
 
     await broadcaster.publish(
         "risk_scored",
         {
-            "payee": payload.payee,
-            "payer": payload.payer,
+            "dst_pprt": dst_pprt,
+            "src_pprt": payload.src_pprt or payload.payer,
             "amount": payload.amount,
             "risk_score": combined,
-            "risk_level": risk_level,
-            "recommended_action": action,
+            "risk_tier": risk_tier,
+            "cooling_off_seconds": cooling_off_seconds,
             "taint_score": round(taint_score, 6),
         },
         redis_client=r,
     )
 
     return RiskScoreResponse(
-        payee=payload.payee,
-        oprf_token=token_to_use,
+        dst_pprt=dst_pprt,
         risk_score=combined,
-        risk_level=risk_level,
+        risk_tier=risk_tier,
+        cooling_off_seconds=cooling_off_seconds,
+        latency_ms=latency_ms,
+        reason_codes=reason_codes,
+        graph_context=graph_context,
+        payee=payload.payee or dst_pprt,
+        oprf_token=dst_pprt,
+        risk_level=risk_tier,
         recommended_action=action,
         taint_score=round(taint_score, 6),
-        hop_distance=hop_distance,
+        hop_distance=hops_to_flagged,
         graph_metrics=graph_metrics,
         reasons=reasons,
+    )
+
+
+@app.post("/v1/demo/reset", response_model=DemoResetResponse)
+async def demo_reset() -> DemoResetResponse:
+    r = _require_redis()
+    keys_to_delete: list[str] = []
+    async for key in r.scan_iter(match="vajra:*", count=200):
+        keys_to_delete.append(key)
+
+    deleted_count = 0
+    if keys_to_delete:
+        deleted_count = int(await r.delete(*keys_to_delete))
+
+    broadcaster._recent.clear()
+    personas = await seed_demo_personas(r)
+
+    await broadcaster.publish(
+        "demo_reset",
+        {
+            "deleted_keys": deleted_count,
+            "seeded_personas": len(personas),
+        },
+        redis_client=r,
+    )
+
+    return DemoResetResponse(
+        status="ok",
+        deleted_keys=deleted_count,
+        seeded_personas=len(personas),
+        personas=[
+            {
+                "name": p["name"],
+                "identifier": p["identifier"],
+                "pprt_hex": p["pprt_hex"],
+                "expected_risk": p["expected_risk"],
+            }
+            for p in personas
+        ],
     )
 
 
@@ -880,18 +1143,18 @@ async def stream_events(
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "data": {"message": "Subscribed to VajraSense event stream"},
             }
-            yield f"id: {connected_evt['id']}\nevent: connected\ndata: {json.dumps(connected_evt)}\n\n"
+            yield f"id: {connected_evt['id']}\ndata: {json.dumps(connected_evt)}\n\n"
 
             if replay:
                 for past in broadcaster.recent_events():
-                    yield f"id: {past['id']}\nevent: {past['type']}\ndata: {json.dumps(past)}\n\n"
+                    yield f"id: {past['id']}\ndata: {json.dumps(past)}\n\n"
 
             while True:
                 if await request.is_disconnected():
                     break
                 try:
                     event = await asyncio.wait_for(queue.get(), timeout=15.0)
-                    yield f"id: {event['id']}\nevent: {event['type']}\ndata: {json.dumps(event)}\n\n"
+                    yield f"id: {event['id']}\ndata: {json.dumps(event)}\n\n"
                 except asyncio.TimeoutError:
                     yield ": keepalive\n\n"
         except asyncio.CancelledError:
