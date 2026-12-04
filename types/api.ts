@@ -74,6 +74,41 @@ export interface HealthResponse {
   redis?: boolean;
 }
 
+export interface GraphSnapshotNode {
+  id: string;
+  pprt: string;
+  label: string;
+  risk_tier: RiskTier;
+  taint_score: number;
+  trust_shield?: number;
+  hops_to_flagged: number | null;
+  passthrough_ratio_15m: number;
+  inflow_15m?: number;
+  outflow_15m?: number;
+  tx_count?: number;
+  last_seen?: string | null;
+}
+
+export interface GraphSnapshotEdge {
+  tx_id: string | null;
+  src_pprt?: string;
+  dst_pprt?: string;
+  source: string;
+  target: string;
+  sender_label?: string;
+  receiver_label?: string;
+  amount: number;
+  risk_tier?: RiskTier;
+  taint_score?: number;
+  is_fraud?: boolean;
+  timestamp?: string | null;
+}
+
+export interface GraphSnapshotResponse {
+  nodes: GraphSnapshotNode[];
+  edges: GraphSnapshotEdge[];
+}
+
 export interface ApiErrorDetail {
   message: string;
   status?: number;

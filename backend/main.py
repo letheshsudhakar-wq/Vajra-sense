@@ -1060,8 +1060,10 @@ async def oprf_evaluate(payload: OPRFEvaluateRequest) -> OPRFEvaluateResponse:
 @app.post("/v1/tx/ingest", response_model=TxIngestResponse)
 async def tx_ingest(payload: TxIngestRequest) -> TxIngestResponse:
     r = _require_redis()
-    src = (payload.src_pprt or payload.sender or "").strip()
-    dst = (payload.dst_pprt or payload.receiver or "").strip()
+    raw_src = (payload.src_pprt or payload.sender or "").strip()
+    raw_dst = (payload.dst_pprt or payload.receiver or "").strip()
+    _, src = _resolve_target_pprt(raw_src)
+    _, dst = _resolve_target_pprt(raw_dst)
     tx_id = payload.tx_id or f"tx_{uuid.uuid4().hex[:12]}"
     now_iso = (
         datetime.fromtimestamp(payload.ts, tz=timezone.utc).isoformat()
@@ -1069,20 +1071,7 @@ async def tx_ingest(payload: TxIngestRequest) -> TxIngestResponse:
         else datetime.now(timezone.utc).isoformat()
     )
 
-    tx_record = {
-        "tx_id": tx_id,
-        "sender": src,
-        "receiver": dst,
-        "src_pprt": src,
-        "dst_pprt": dst,
-        "amount": str(payload.amount),
-        "is_fraud": "1" if payload.is_fraud else "0",
-        "timestamp": now_iso,
-        "metadata": json.dumps(payload.metadata),
-    }
-
     pipe = r.pipeline()
-    pipe.hset(_tx_key(tx_id), mapping=tx_record)
     pipe.sadd(_out_edges_key(src), dst)
     pipe.sadd(_in_edges_key(dst), src)
     pipe.hincrby(_node_key(src), "tx_count", 1)
@@ -1123,8 +1112,43 @@ async def tx_ingest(payload: TxIngestRequest) -> TxIngestResponse:
 
     propagated_nodes = await _propagate_taint_bfs(r, seeds, max_hops=payload.max_hops)
 
-    receiver_raw = await r.hget(_node_key(dst), "taint")
-    receiver_taint = float(receiver_raw) if receiver_raw is not None else 0.0
+    src_data = await r.hgetall(_node_key(src))
+    dst_data = await r.hgetall(_node_key(dst))
+    receiver_taint = float(dst_data.get("taint") or dst_data.get("taint_score") or 0.0)
+    receiver_trust_shield = float(dst_data.get("trust_shield", 0.0))
+
+    if receiver_trust_shield >= 0.8 or receiver_taint < 0.40:
+        risk_tier = "LOW"
+    elif receiver_taint >= 0.75:
+        risk_tier = "HIGH"
+    else:
+        risk_tier = "MEDIUM"
+
+    def _short_label(node_id: str, node_hash: dict[str, str]) -> str:
+        if node_hash.get("persona"):
+            return node_hash["persona"]
+        return f"pprt_{node_id[:8]}...{node_id[-4:]}" if len(node_id) > 16 else node_id
+
+    sender_label = _short_label(src, src_data)
+    receiver_label = _short_label(dst, dst_data)
+    taint_rounded = round(receiver_taint, 6)
+
+    tx_record = {
+        "tx_id": tx_id,
+        "sender": src,
+        "receiver": dst,
+        "src_pprt": src,
+        "dst_pprt": dst,
+        "sender_label": sender_label,
+        "receiver_label": receiver_label,
+        "amount": str(payload.amount),
+        "risk_tier": risk_tier,
+        "taint_score": f"{taint_rounded:.6f}",
+        "is_fraud": "1" if payload.is_fraud else "0",
+        "timestamp": now_iso,
+        "metadata": json.dumps(payload.metadata),
+    }
+    await r.hset(_tx_key(tx_id), mapping=tx_record)
 
     await broadcaster.publish(
         "tx_ingested",
@@ -1134,10 +1158,15 @@ async def tx_ingest(payload: TxIngestRequest) -> TxIngestResponse:
             "dst_pprt": dst,
             "sender": src,
             "receiver": dst,
+            "sender_label": sender_label,
+            "receiver_label": receiver_label,
             "amount": payload.amount,
+            "risk_tier": risk_tier,
+            "taint_score": taint_rounded,
+            "timestamp": now_iso,
             "is_fraud": payload.is_fraud,
             "sender_taint": round(sender_taint, 6),
-            "receiver_taint": round(receiver_taint, 6),
+            "receiver_taint": taint_rounded,
             "propagated_nodes": [u.model_dump() for u in propagated_nodes],
         },
         redis_client=r,
@@ -1152,7 +1181,7 @@ async def tx_ingest(payload: TxIngestRequest) -> TxIngestResponse:
         receiver=dst,
         amount=payload.amount,
         sender_taint=round(sender_taint, 6),
-        receiver_taint=round(receiver_taint, 6),
+        receiver_taint=taint_rounded,
         propagated_nodes=propagated_nodes,
     )
 
@@ -1444,11 +1473,14 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
         "tenure_days": tenure_days,
     }
 
+    raw_src = (payload.src_pprt or payload.payer or "").strip()
+    resolved_src = _resolve_target_pprt(raw_src)[1] if raw_src else None
+
     await broadcaster.publish(
         "risk_scored",
         {
             "dst_pprt": dst_pprt,
-            "src_pprt": payload.src_pprt or payload.payer,
+            "src_pprt": resolved_src,
             "amount": payload.amount,
             "risk_score": combined,
             "risk_tier": risk_tier,
@@ -1457,6 +1489,8 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
             "intervention_mode": intervention_mode,
             "notify_trusted_contact": notify_trusted_contact,
             "taint_score": round(taint_score, 6),
+            "latency_ms": latency_ms,
+            "reason_codes": reason_codes,
         },
         redis_client=r,
     )
@@ -1832,7 +1866,7 @@ async def get_graph_snapshot(
             outflow_15m = float(data.get("outflow_15m", total_sent))
             passthrough_ratio = round(outflow_15m / inflow_15m, 4) if inflow_15m > 0 else 0.0
 
-            if trust_shield >= 0.8 or taint_score < 0.35:
+            if trust_shield >= 0.8 or taint_score < 0.40:
                 risk_tier = "LOW"
             elif taint_score >= 0.75:
                 risk_tier = "HIGH"
@@ -1857,11 +1891,12 @@ async def get_graph_snapshot(
                 }
             )
 
+    node_by_id = {n["id"]: n for n in nodes}
     edges: list[dict[str, Any]] = []
     seen_pairs: set[tuple[str, str]] = set()
     if tx_keys:
         pipe = r.pipeline()
-        for key in tx_keys[:limit]:
+        for key in tx_keys:
             pipe.hgetall(key)
         tx_hashes = await pipe.execute()
 
@@ -1873,12 +1908,22 @@ async def get_graph_snapshot(
             if not src or not dst:
                 continue
             seen_pairs.add((src, dst))
+            src_node = node_by_id.get(src)
+            dst_node = node_by_id.get(dst)
+            src_short = f"pprt_{src[:8]}...{src[-4:]}" if len(src) > 16 else src
+            dst_short = f"pprt_{dst[:8]}...{dst[-4:]}" if len(dst) > 16 else dst
             edges.append(
                 {
                     "tx_id": data.get("tx_id"),
+                    "src_pprt": src,
+                    "dst_pprt": dst,
                     "source": src,
                     "target": dst,
+                    "sender_label": data.get("sender_label") or (src_node["label"] if src_node else src_short),
+                    "receiver_label": data.get("receiver_label") or (dst_node["label"] if dst_node else dst_short),
                     "amount": float(data.get("amount", 0.0)),
+                    "risk_tier": data.get("risk_tier") or (dst_node["risk_tier"] if dst_node else "LOW"),
+                    "taint_score": float(data.get("taint_score", dst_node["taint_score"] if dst_node else 0.0)),
                     "is_fraud": data.get("is_fraud") == "1",
                     "timestamp": data.get("timestamp"),
                 }
@@ -1895,12 +1940,22 @@ async def get_graph_snapshot(
             for dst in targets or ():
                 if (src, dst) not in seen_pairs and len(edges) < limit:
                     seen_pairs.add((src, dst))
+                    src_node = node_by_id.get(src)
+                    dst_node = node_by_id.get(dst)
+                    src_short = f"pprt_{src[:8]}...{src[-4:]}" if len(src) > 16 else src
+                    dst_short = f"pprt_{dst[:8]}...{dst[-4:]}" if len(dst) > 16 else dst
                     edges.append(
                         {
                             "tx_id": None,
+                            "src_pprt": src,
+                            "dst_pprt": dst,
                             "source": src,
                             "target": dst,
+                            "sender_label": src_node["label"] if src_node else src_short,
+                            "receiver_label": dst_node["label"] if dst_node else dst_short,
                             "amount": 0.0,
+                            "risk_tier": dst_node["risk_tier"] if dst_node else "LOW",
+                            "taint_score": dst_node["taint_score"] if dst_node else 0.0,
                             "is_fraud": False,
                             "timestamp": None,
                         }

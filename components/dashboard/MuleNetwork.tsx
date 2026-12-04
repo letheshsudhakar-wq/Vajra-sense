@@ -171,7 +171,18 @@ export function MuleNetwork({
   const containerRef = useRef<HTMLDivElement>(null);
   const fgRef = useRef<ForceGraphRef>(null);
   const [width, setWidth] = useState(640);
-  const [selectedNode, setSelectedNode] = useState<GraphNode>(nodes[2] || nodes[0]);
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(
+    () => (nodes[2] || nodes[0])?.id ?? null
+  );
+
+  const selectedNode = useMemo<GraphNode | null>(() => {
+    if (nodes.length === 0) return null;
+    if (selectedNodeId) {
+      const match = nodes.find((n) => n.id === selectedNodeId);
+      if (match) return match;
+    }
+    return nodes[nodes.length - 1] ?? nodes[0] ?? null;
+  }, [nodes, selectedNodeId]);
 
   const isDemoTopology = useMemo(
     () => nodes.every((n) => n.id in DEMO_POSITIONS),
@@ -238,8 +249,12 @@ export function MuleNetwork({
     setTimeout(() => fitGraph(), 260);
   };
 
-  const incomingLinks = links.filter((l) => l.target === selectedNode.id);
-  const outgoingLinks = links.filter((l) => l.source === selectedNode.id);
+  const incomingLinks = selectedNode
+    ? links.filter((l) => l.target === selectedNode.id)
+    : [];
+  const outgoingLinks = selectedNode
+    ? links.filter((l) => l.source === selectedNode.id)
+    : [];
   const incomingTotal = incomingLinks.reduce((sum, l) => sum + l.amount, 0);
   const outgoingTotal = outgoingLinks.reduce((sum, l) => sum + l.amount, 0);
 
@@ -395,7 +410,7 @@ export function MuleNetwork({
               const y = node.y ?? 0;
               const radius = 15;
               const color = getNodeColor(node.riskTier);
-              const isSelected = node.id === selectedNode.id;
+              const isSelected = selectedNode ? node.id === selectedNode.id : false;
               const demoMeta = DEMO_POSITIONS[node.id];
               const shortId = demoMeta?.shortId ?? node.id.slice(0, 2).toUpperCase();
               const hopText =
@@ -451,7 +466,7 @@ export function MuleNetwork({
             }}
             onNodeClick={(nodeObj) => {
               const found = nodes.find((n) => n.id === (nodeObj as GraphNode).id);
-              if (found) setSelectedNode(found);
+              if (found) setSelectedNodeId(found.id);
             }}
           />
           )}

@@ -1,8 +1,8 @@
 "use client";
 
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Building2, BrainCircuit, Lock } from "lucide-react";
-import { getApiMode } from "@/lib/api";
+import { fetchGraphSnapshot, getApiMode } from "@/lib/api";
 import { INITIAL_AUDIT_LOGS } from "@/lib/mock-data";
 import { explainReasonCodes } from "@/lib/explainability";
 import { computeLatencyStats } from "@/lib/telemetry";
@@ -18,6 +18,8 @@ import {
   MuleNetwork,
   INITIAL_GRAPH_LINKS,
   INITIAL_GRAPH_NODES,
+  type GraphLink,
+  type GraphNode,
 } from "@/components/dashboard/MuleNetwork";
 import { PrivacyAudit } from "@/components/dashboard/PrivacyAudit";
 import { DemoControls } from "@/components/dashboard/DemoControls";
@@ -86,10 +88,126 @@ export default function DashboardPage() {
       : INITIAL_METRICS
   );
   const [txRows, setTxRows] = useState<DashboardTxRow[]>(isLiveMode ? [] : INITIAL_TX_ROWS);
-  const [graphNodes, setGraphNodes] = useState(isLiveMode ? [] : INITIAL_GRAPH_NODES);
-  const [graphLinks, setGraphLinks] = useState(isLiveMode ? [] : INITIAL_GRAPH_LINKS);
+  const [graphNodes, setGraphNodes] = useState<GraphNode[]>(isLiveMode ? [] : INITIAL_GRAPH_NODES);
+  const [graphLinks, setGraphLinks] = useState<GraphLink[]>(isLiveMode ? [] : INITIAL_GRAPH_LINKS);
   const [highlightStep, setHighlightStep] = useState<number | null>(null);
   const [isSimulatingChain, setIsSimulatingChain] = useState(false);
+
+  const hydrateLiveGraph = useCallback(async () => {
+    if (!isLiveMode) return;
+    try {
+      const snapshot = await fetchGraphSnapshot("live");
+      const shortPprt = (p: string) =>
+        p.length > 16 ? `${p.slice(0, 10)}...${p.slice(-4)}` : p;
+
+      const hydratedNodes: GraphNode[] = (snapshot.nodes || []).map((n) => {
+        const tier =
+          n.risk_tier === "LOW" || n.risk_tier === "MEDIUM" || n.risk_tier === "HIGH"
+            ? n.risk_tier
+            : "LOW";
+        return {
+          id: n.id,
+          label: n.label || shortPprt(n.pprt || n.id),
+          pprt: shortPprt(n.pprt || n.id),
+          role: tier === "HIGH" ? "Flagged Node" : "Live Node",
+          bankNode: "Live Switch",
+          riskTier: tier,
+          riskScore: n.taint_score,
+          taintScore: n.taint_score,
+          passthrough15m: n.passthrough_ratio_15m ?? null,
+          hopsToFlagged: n.hops_to_flagged ?? null,
+          reasonCodes: [],
+          lastUpdated: n.last_seen ?? null,
+          val: tier === "HIGH" ? 11 : tier === "MEDIUM" ? 9 : 7,
+        };
+      });
+
+      const nodeMap = new Map(hydratedNodes.map((n) => [n.id, n]));
+      const hydratedLinks: GraphLink[] = [];
+      const hydratedRows: DashboardTxRow[] = [];
+
+      for (const e of snapshot.edges || []) {
+        const src = e.src_pprt || e.source;
+        const dst = e.dst_pprt || e.target;
+        if (!src || !dst) continue;
+        if (!nodeMap.has(src)) {
+          nodeMap.set(src, {
+            id: src,
+            label: e.sender_label || shortPprt(src),
+            pprt: shortPprt(src),
+            role: "Sender",
+            bankNode: "Live Switch",
+            riskTier: "LOW",
+            riskScore: 0,
+            taintScore: 0,
+            passthrough15m: null,
+            hopsToFlagged: null,
+            reasonCodes: [],
+            val: 7,
+          });
+        }
+        if (!nodeMap.has(dst)) {
+          const tier = e.risk_tier ?? "LOW";
+          nodeMap.set(dst, {
+            id: dst,
+            label: e.receiver_label || shortPprt(dst),
+            pprt: shortPprt(dst),
+            role: "Recipient",
+            bankNode: "Live Switch",
+            riskTier: tier,
+            riskScore: e.taint_score ?? 0,
+            taintScore: e.taint_score ?? 0,
+            passthrough15m: null,
+            hopsToFlagged: null,
+            reasonCodes: [],
+            val: tier === "HIGH" ? 11 : 8,
+          });
+        }
+        const edgeTier = e.risk_tier ?? nodeMap.get(dst)?.riskTier ?? "LOW";
+        const edgeTaint = e.taint_score ?? nodeMap.get(dst)?.taintScore ?? 0;
+        hydratedLinks.push({
+          source: src,
+          target: dst,
+          amount: e.amount ?? 0,
+          hopLabel: e.tx_id ? "Settled" : "Edge",
+          isMuleEdge: edgeTier === "HIGH" || edgeTaint >= 0.75 || Boolean(e.is_fraud),
+          status: "COMPLETED",
+        });
+        if (e.tx_id) {
+          hydratedRows.push({
+            id: `live-${e.tx_id}`,
+            txId: e.tx_id,
+            srcPprt: shortPprt(src),
+            dstPprt: shortPprt(dst),
+            amount: e.amount ?? 0,
+            tier: edgeTier,
+            latencyMs: 0,
+            status: "COMPLETED",
+            timeLabel: e.timestamp
+              ? new Date(e.timestamp).toTimeString().slice(0, 8)
+              : new Date().toTimeString().slice(0, 8),
+            isMock: false,
+          });
+        }
+      }
+
+      setGraphNodes(Array.from(nodeMap.values()));
+      setGraphLinks(hydratedLinks);
+      if (hydratedRows.length > 0) {
+        setTxRows(hydratedRows);
+        setMetrics((prev) => ({
+          ...prev,
+          completedPayments: Math.max(prev.completedPayments, hydratedRows.length),
+        }));
+      }
+    } catch {
+      // Keep live SSE stream active even if initial snapshot fails
+    }
+  }, [isLiveMode]);
+
+  useEffect(() => {
+    void hydrateLiveGraph();
+  }, [hydrateLiveGraph]);
 
   const handleSseEvent = useCallback((event: ParsedSseEvent) => {
     const d = event.data;
@@ -97,6 +215,11 @@ export default function DashboardPage() {
 
     const shortPprt = (p: string) =>
       p.length > 16 ? `${p.slice(0, 10)}...${p.slice(-4)}` : p;
+
+    if (event.type === "demo_reset") {
+      void hydrateLiveGraph();
+      return;
+    }
 
     if (event.type === "risk_scored") {
       const src = typeof d.src_pprt === "string" ? d.src_pprt : "";
@@ -108,18 +231,23 @@ export default function DashboardPage() {
           ? d.risk_tier
           : "UNKNOWN";
       const taintScore = typeof d.taint_score === "number" ? d.taint_score : null;
-      if (!src || !dst) return;
+      const latencyMs = typeof d.latency_ms === "number" ? d.latency_ms : undefined;
+      const reasonCodes = Array.isArray(d.reason_codes)
+        ? d.reason_codes.filter((c): c is string => typeof c === "string")
+        : [];
+      if (!dst) return;
 
       setMetrics((prev) => ({
         ...prev,
         riskChecks: prev.riskChecks + 1,
         highRiskAssessments:
           riskTier === "HIGH" ? prev.highRiskAssessments + 1 : prev.highRiskAssessments,
+        sampleLatencyMs: latencyMs ?? prev.sampleLatencyMs,
       }));
 
       setGraphNodes((prev) => {
         const map = new Map(prev.map((n) => [n.id, n]));
-        if (!map.has(src)) {
+        if (src && !map.has(src)) {
           map.set(src, {
             id: src,
             label: shortPprt(src),
@@ -147,8 +275,92 @@ export default function DashboardPage() {
           taintScore,
           passthrough15m: existingDst?.passthrough15m ?? null,
           hopsToFlagged: existingDst?.hopsToFlagged ?? null,
-          reasonCodes: existingDst?.reasonCodes ?? [],
+          reasonCodes: reasonCodes.length > 0 ? reasonCodes : (existingDst?.reasonCodes ?? []),
           lastUpdated: event.timestamp ?? new Date().toISOString(),
+          val: riskTier === "HIGH" ? 11 : 8,
+        });
+        return Array.from(map.values());
+      });
+
+      if (src) {
+        setGraphLinks((prev) => [
+          ...prev.filter((l) => !(l.source === src && l.target === dst && l.status === "PENDING")),
+          {
+            source: src,
+            target: dst,
+            amount,
+            hopLabel: "Pending",
+            isMuleEdge: riskTier === "HIGH",
+            status: "PENDING",
+          },
+        ]);
+      }
+      return;
+    }
+
+    if (event.type === "tx_ingested") {
+      const src = typeof d.src_pprt === "string" ? d.src_pprt : "";
+      const dst = typeof d.dst_pprt === "string" ? d.dst_pprt : "";
+      const amount = typeof d.amount === "number" ? d.amount : 0;
+      const txId = typeof d.tx_id === "string" ? d.tx_id : `TX-${Date.now()}`;
+      const senderLabel = typeof d.sender_label === "string" ? d.sender_label : shortPprt(src);
+      const receiverLabel = typeof d.receiver_label === "string" ? d.receiver_label : shortPprt(dst);
+      const senderTaint = typeof d.sender_taint === "number" ? d.sender_taint : 0;
+      const taintScore =
+        typeof d.taint_score === "number"
+          ? d.taint_score
+          : typeof d.receiver_taint === "number"
+            ? d.receiver_taint
+            : 0;
+      const riskTier =
+        d.risk_tier === "LOW" || d.risk_tier === "MEDIUM" || d.risk_tier === "HIGH"
+          ? d.risk_tier
+          : taintScore >= 0.75
+            ? "HIGH"
+            : taintScore >= 0.4
+              ? "MEDIUM"
+              : "LOW";
+      const timeSource = typeof d.timestamp === "string" ? d.timestamp : event.timestamp;
+      if (!src || !dst) return;
+
+      setMetrics((prev) => ({
+        ...prev,
+        completedPayments: prev.completedPayments + 1,
+      }));
+
+      setGraphNodes((prev) => {
+        const map = new Map(prev.map((n) => [n.id, n]));
+        const existingSrc = map.get(src);
+        map.set(src, {
+          id: src,
+          label: existingSrc?.label ?? senderLabel,
+          pprt: shortPprt(src),
+          role: existingSrc?.role ?? "Sender",
+          bankNode: "Live Switch",
+          riskTier: existingSrc?.riskTier ?? (senderTaint >= 0.75 ? "HIGH" : senderTaint >= 0.4 ? "MEDIUM" : "LOW"),
+          riskScore: existingSrc?.riskScore ?? senderTaint,
+          taintScore: Math.max(existingSrc?.taintScore ?? 0, senderTaint),
+          passthrough15m: existingSrc?.passthrough15m ?? null,
+          hopsToFlagged: existingSrc?.hopsToFlagged ?? null,
+          reasonCodes: existingSrc?.reasonCodes ?? [],
+          lastUpdated: timeSource ?? new Date().toISOString(),
+          val: existingSrc?.val ?? 7,
+        });
+
+        const existingDst = map.get(dst);
+        map.set(dst, {
+          id: dst,
+          label: existingDst?.label ?? receiverLabel,
+          pprt: shortPprt(dst),
+          role: existingDst?.role ?? "Recipient",
+          bankNode: "Live Switch",
+          riskTier: existingDst?.riskTier && existingDst.riskTier !== "LOW" ? existingDst.riskTier : riskTier,
+          riskScore: existingDst?.riskScore ?? taintScore,
+          taintScore: Math.max(existingDst?.taintScore ?? 0, taintScore),
+          passthrough15m: existingDst?.passthrough15m ?? null,
+          hopsToFlagged: existingDst?.hopsToFlagged ?? null,
+          reasonCodes: existingDst?.reasonCodes ?? [],
+          lastUpdated: timeSource ?? new Date().toISOString(),
           val: riskTier === "HIGH" ? 11 : 8,
         });
         return Array.from(map.values());
@@ -160,55 +372,37 @@ export default function DashboardPage() {
           source: src,
           target: dst,
           amount,
-          hopLabel: "Pending",
-          isMuleEdge: riskTier === "HIGH",
-          status: "PENDING",
-        },
-      ]);
-      return;
-    }
-
-    if (event.type === "tx_ingested") {
-      const src = typeof d.src_pprt === "string" ? d.src_pprt : "";
-      const dst = typeof d.dst_pprt === "string" ? d.dst_pprt : "";
-      const amount = typeof d.amount === "number" ? d.amount : 0;
-      const txId = typeof d.tx_id === "string" ? d.tx_id : `TX-${Date.now()}`;
-      if (!src || !dst) return;
-
-      setMetrics((prev) => ({
-        ...prev,
-        completedPayments: prev.completedPayments + 1,
-      }));
-
-      setGraphLinks((prev) => [
-        ...prev.filter((l) => !(l.source === src && l.target === dst && l.status === "PENDING")),
-        {
-          source: src,
-          target: dst,
-          amount,
           hopLabel: "Settled",
-          isMuleEdge: false,
+          isMuleEdge: riskTier === "HIGH" || taintScore >= 0.75 || Boolean(d.is_fraud),
           status: "COMPLETED",
         },
       ]);
 
-      setTxRows((prev) => [
-        {
-          id: `live-${txId}`,
-          txId,
-          srcPprt: shortPprt(src),
-          dstPprt: shortPprt(dst),
-          amount,
-          tier: "LOW",
-          latencyMs: 0,
-          status: "COMPLETED",
-          timeLabel: new Date().toTimeString().slice(0, 8),
-          isMock: false,
-        },
-        ...prev,
-      ]);
+      setTxRows((prev) => {
+        const rowId = `live-${txId}`;
+        if (prev.some((r) => r.id === rowId || r.txId === txId)) {
+          return prev;
+        }
+        return [
+          {
+            id: rowId,
+            txId,
+            srcPprt: shortPprt(src),
+            dstPprt: shortPprt(dst),
+            amount,
+            tier: riskTier,
+            latencyMs: 0,
+            status: "COMPLETED",
+            timeLabel: timeSource
+              ? new Date(timeSource).toTimeString().slice(0, 8)
+              : new Date().toTimeString().slice(0, 8),
+            isMock: false,
+          },
+          ...prev,
+        ];
+      });
     }
-  }, []);
+  }, [hydrateLiveGraph]);
 
   const { connectionState, logs, lastError, appendMockLog, setLogs } = useEventStream(
     apiMode,

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { getApiMode } from "@/lib/api";
 import { INITIAL_AUDIT_LOGS } from "@/lib/mock-data";
 import { createEventStreamClient, type StreamConnectionState } from "@/lib/sse";
@@ -24,6 +24,11 @@ export function useEventStream(
   );
   const [logs, setLogs] = useState<AuditLogEntry[]>(INITIAL_AUDIT_LOGS);
   const [lastError, setLastError] = useState<string | null>(null);
+  const onEventRef = useRef(onEvent);
+
+  useEffect(() => {
+    onEventRef.current = onEvent;
+  }, [onEvent]);
 
   useEffect(() => {
     const client = createEventStreamClient(
@@ -51,19 +56,22 @@ export function useEventStream(
             // Non-JSON SSE payload; keep raw detail
           }
 
-          if (parsed && onEvent) {
-            onEvent(parsed);
+          if (parsed && onEventRef.current) {
+            onEventRef.current(parsed);
           }
 
-          const eventType =
+          const eventType: AuditLogEntry["eventType"] =
             parsed?.type === "risk_scored"
               ? "RISK_SCORE"
               : parsed?.type === "tx_ingested"
                 ? "TX_INGEST"
-                : "SSE_CONNECT";
+                : parsed?.type === "SCAM_REPORTED" || parsed?.type === "TOKEN_PUBLISHED"
+                  ? "TAINT_PROPAGATE"
+                  : "SSE_CONNECT";
 
           const pprt =
             (typeof parsed?.data?.dst_pprt === "string" && parsed.data.dst_pprt) ||
+            (typeof parsed?.data?.pprt === "string" && parsed.data.pprt) ||
             (typeof parsed?.data?.src_pprt === "string" && parsed.data.src_pprt) ||
             "live_sse_payload";
 

@@ -1,6 +1,7 @@
 import type {
   ApiErrorDetail,
   ApiMode,
+  GraphSnapshotResponse,
   HealthResponse,
   OprfEvaluateRequest,
   OprfEvaluateResponse,
@@ -379,4 +380,40 @@ export async function ingestSettledTransaction(
     status: "accepted_mock",
     tx_id: req.tx_id,
   };
+}
+
+/**
+ * Fetches the initial Redis graph snapshot from GET /v1/graph.
+ */
+export async function fetchGraphSnapshot(
+  mode: ApiMode = getApiMode(),
+  options?: { timeoutMs?: number; signal?: AbortSignal }
+): Promise<GraphSnapshotResponse> {
+  if (mode !== "live") {
+    return { nodes: [], edges: [] };
+  }
+  const baseUrl = getApiBaseUrl();
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const onExternalAbort = () => controller.abort();
+  options?.signal?.addEventListener("abort", onExternalAbort, { once: true });
+
+  try {
+    const res = await fetch(`${baseUrl}/v1/graph`, {
+      method: "GET",
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      throw new ApiRequestError({
+        message: `Backend returned HTTP ${res.status} on /v1/graph`,
+        status: res.status,
+        endpoint: "/v1/graph",
+      });
+    }
+    return (await res.json()) as GraphSnapshotResponse;
+  } finally {
+    clearTimeout(timer);
+    options?.signal?.removeEventListener("abort", onExternalAbort);
+  }
 }
