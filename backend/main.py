@@ -1265,6 +1265,117 @@ async def demo_reset() -> DemoResetResponse:
     )
 
 
+@app.get("/v1/graph")
+async def get_graph_snapshot(
+    limit: int = Query(default=200, ge=1, le=500, description="Max recent transactions/edges to return."),
+) -> dict[str, Any]:
+    r = _require_redis()
+
+    node_keys: list[str] = [k async for k in r.scan_iter(match="vajra:node:*", count=200)]
+    tx_keys: list[str] = [k async for k in r.scan_iter(match="vajra:tx:*", count=200)]
+    out_keys: list[str] = [k async for k in r.scan_iter(match="vajra:graph:out:*", count=200)]
+
+    nodes: list[dict[str, Any]] = []
+    if node_keys:
+        pipe = r.pipeline()
+        for key in node_keys:
+            pipe.hgetall(key)
+        node_hashes = await pipe.execute()
+
+        for key, data in zip(node_keys, node_hashes):
+            if not data:
+                continue
+            node_id = key.removeprefix("vajra:node:")
+            taint_score = float(data.get("taint") or data.get("taint_score") or 0.0)
+            trust_shield = float(data.get("trust_shield", 0.0))
+            hop_raw = data.get("hop_distance") or data.get("hops_to_flagged")
+            hop_int = int(hop_raw) if hop_raw is not None and hop_raw != "" else None
+            hops_to_flagged = hop_int if (taint_score > 0 and hop_int is not None and hop_int < 99) else None
+
+            total_received = float(data.get("total_received", 0.0))
+            total_sent = float(data.get("total_sent", 0.0))
+            inflow_15m = float(data.get("inflow_15m", total_received))
+            outflow_15m = float(data.get("outflow_15m", total_sent))
+            passthrough_ratio = round(outflow_15m / inflow_15m, 4) if inflow_15m > 0 else 0.0
+
+            if trust_shield >= 0.8 or taint_score < 0.35:
+                risk_tier = "LOW"
+            elif taint_score >= 0.75:
+                risk_tier = "HIGH"
+            else:
+                risk_tier = "MEDIUM"
+
+            short_pprt = f"pprt_{node_id[:8]}...{node_id[-4:]}" if len(node_id) > 16 else node_id
+            nodes.append(
+                {
+                    "id": node_id,
+                    "pprt": node_id,
+                    "label": data.get("persona") or short_pprt,
+                    "risk_tier": risk_tier,
+                    "taint_score": round(taint_score, 6),
+                    "trust_shield": round(trust_shield, 6),
+                    "hops_to_flagged": hops_to_flagged,
+                    "passthrough_ratio_15m": passthrough_ratio,
+                    "inflow_15m": round(inflow_15m, 2),
+                    "outflow_15m": round(outflow_15m, 2),
+                    "tx_count": int(data.get("tx_count", 0)),
+                    "last_seen": data.get("last_seen"),
+                }
+            )
+
+    edges: list[dict[str, Any]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    if tx_keys:
+        pipe = r.pipeline()
+        for key in tx_keys[:limit]:
+            pipe.hgetall(key)
+        tx_hashes = await pipe.execute()
+
+        for data in tx_hashes:
+            if not data:
+                continue
+            src = data.get("src_pprt") or data.get("sender") or ""
+            dst = data.get("dst_pprt") or data.get("receiver") or ""
+            if not src or not dst:
+                continue
+            seen_pairs.add((src, dst))
+            edges.append(
+                {
+                    "tx_id": data.get("tx_id"),
+                    "source": src,
+                    "target": dst,
+                    "amount": float(data.get("amount", 0.0)),
+                    "is_fraud": data.get("is_fraud") == "1",
+                    "timestamp": data.get("timestamp"),
+                }
+            )
+
+    if out_keys and len(edges) < limit:
+        pipe = r.pipeline()
+        for key in out_keys:
+            pipe.smembers(key)
+        out_sets = await pipe.execute()
+
+        for key, targets in zip(out_keys, out_sets):
+            src = key.removeprefix("vajra:graph:out:")
+            for dst in targets or ():
+                if (src, dst) not in seen_pairs and len(edges) < limit:
+                    seen_pairs.add((src, dst))
+                    edges.append(
+                        {
+                            "tx_id": None,
+                            "source": src,
+                            "target": dst,
+                            "amount": 0.0,
+                            "is_fraud": False,
+                            "timestamp": None,
+                        }
+                    )
+
+    edges.sort(key=lambda e: e.get("timestamp") or "", reverse=True)
+    return {"nodes": nodes, "edges": edges[:limit]}
+
+
 @app.get("/v1/stream/events")
 async def stream_events(
     request: Request,
