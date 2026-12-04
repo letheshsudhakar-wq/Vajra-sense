@@ -1,0 +1,57 @@
+@import "tailwindcss";
+
+:root {
+  --vs-bg: #ffffff;
+  --vs-primary: #0b57d0;
+  --vs-soft-blue: #d3e3fd;
+  --vs-surface: #f5f7fb;
+  --vs-text: #202124;
+  --vs-text-secondary: #5f6368;
+  --vs-border: #dadce0;
+  --vs-success: #188038;
+  --vs-warning: #f9ab00;
+  --vs-danger: #d93025;
+
+  --cmd-bg: #080d18;
+  --cmd-surface: #111c2e;
+  --cmd-primary: #00d4aa;
+  --cmd-danger: #ff4757;
+  --cmd-warning: #ffb020;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  font-family: var(--font-roboto), "Roboto", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Subtle scrollbar inside simulated phone viewport */
+.phone-scroll::-webkit-scrollbar {
+  width: 3px;
+}
+
+.phone-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.phone-scroll::-webkit-scrollbar-thumb {
+  background: rgba(95, 99, 104, 0.25);
+  border-radius: 9999px;
+}
+
+/* Hide scrollbars on horizontal pill rails */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}

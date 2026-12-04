@@ -1,0 +1,331 @@
+import type {
+  ApiErrorDetail,
+  ApiMode,
+  OprfEvaluateRequest,
+  OprfEvaluateResponse,
+  RiskScoreRequest,
+  RiskScoreResponse,
+  TxIngestRequest,
+  TxIngestResponse,
+} from "@/types/api";
+import { ALL_DEMO_RECIPIENTS } from "./mock-data";
+
+const DEFAULT_TIMEOUT_MS = 5000;
+
+export function getApiBaseUrl(): string {
+  return (process.env.NEXT_PUBLIC_API_URL || "").replace(/\/+$/, "");
+}
+
+export function getApiMode(): ApiMode {
+  const configured = process.env.NEXT_PUBLIC_API_MODE?.toLowerCase();
+  if (configured === "live") return "live";
+  if (configured === "mock") return "mock";
+  return "mock";
+}
+
+export class ApiRequestError extends Error {
+  detail: ApiErrorDetail;
+
+  constructor(detail: ApiErrorDetail) {
+    super(detail.message);
+    this.name = "ApiRequestError";
+    this.detail = detail;
+  }
+}
+
+export function validateOprfEvaluateResponse(data: unknown): OprfEvaluateResponse {
+  if (!data || typeof data !== "object") {
+    throw new Error("Malformed OPRF response: expected JSON object.");
+  }
+  const obj = data as Record<string, unknown>;
+  if (typeof obj.evaluated_element !== "string" || !/^[0-9a-fA-F]{64}$/.test(obj.evaluated_element)) {
+    throw new Error("Malformed OPRF response: evaluated_element must be a 64-char hex string.");
+  }
+  if (typeof obj.eval_ms !== "number" || !Number.isFinite(obj.eval_ms)) {
+    throw new Error("Malformed OPRF response: eval_ms must be a finite number.");
+  }
+  return {
+    evaluated_element: obj.evaluated_element.toLowerCase(),
+    eval_ms: obj.eval_ms,
+  };
+}
+
+export function validateRiskScoreResponse(data: unknown): RiskScoreResponse {
+  if (!data || typeof data !== "object") {
+    throw new Error("Malformed risk response: expected JSON object.");
+  }
+  const obj = data as Record<string, unknown>;
+  if (typeof obj.dst_pprt !== "string" || !obj.dst_pprt) {
+    throw new Error("Malformed risk response: missing dst_pprt.");
+  }
+  if (typeof obj.risk_score !== "number" || !Number.isFinite(obj.risk_score)) {
+    throw new Error("Malformed risk response: risk_score must be a finite number.");
+  }
+  if (
+    obj.risk_tier !== "LOW" &&
+    obj.risk_tier !== "MEDIUM" &&
+    obj.risk_tier !== "HIGH" &&
+    obj.risk_tier !== "UNKNOWN"
+  ) {
+    throw new Error("Malformed risk response: invalid risk_tier.");
+  }
+  if (typeof obj.cooling_off_seconds !== "number" || !Number.isFinite(obj.cooling_off_seconds)) {
+    throw new Error("Malformed risk response: cooling_off_seconds must be a number.");
+  }
+  if (typeof obj.latency_ms !== "number" || !Number.isFinite(obj.latency_ms)) {
+    throw new Error("Malformed risk response: latency_ms must be a number.");
+  }
+  if (!Array.isArray(obj.reason_codes) || !obj.reason_codes.every((c) => typeof c === "string")) {
+    throw new Error("Malformed risk response: reason_codes must be a string array.");
+  }
+  const gc = obj.graph_context as Record<string, unknown> | undefined;
+  if (
+    !gc ||
+    typeof gc !== "object" ||
+    typeof gc.passthrough_ratio_15m !== "number" ||
+    typeof gc.taint_score !== "number"
+  ) {
+    throw new Error("Malformed risk response: invalid graph_context.");
+  }
+
+  return data as RiskScoreResponse;
+}
+
+async function postJson<TReq, TRes>(
+  endpoint: string,
+  body: TReq,
+  options?: {
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    validate?: (raw: unknown) => TRes;
+  }
+): Promise<TRes> {
+  const baseUrl = getApiBaseUrl();
+  if (!baseUrl) {
+    throw new ApiRequestError({
+      message: "NEXT_PUBLIC_API_URL is not configured for live requests.",
+      endpoint,
+      isNetworkError: true,
+    });
+  }
+
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  const onExternalAbort = () => controller.abort();
+  options?.signal?.addEventListener("abort", onExternalAbort, { once: true });
+
+  const url = `${baseUrl}${endpoint}`;
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (timedOut) {
+      throw new ApiRequestError({
+        message: `Request to ${endpoint} timed out after ${timeoutMs}ms.`,
+        endpoint,
+        isTimeoutError: true,
+        isNetworkError: true,
+      });
+    }
+    throw new ApiRequestError({
+      message:
+        err instanceof Error
+          ? `Network failure reaching ${endpoint}: ${err.message}`
+          : `Network failure reaching ${endpoint}`,
+      endpoint,
+      isNetworkError: true,
+    });
+  } finally {
+    clearTimeout(timer);
+    options?.signal?.removeEventListener("abort", onExternalAbort);
+  }
+
+  if (!response.ok) {
+    const text = await response.text().catch(() => "");
+    throw new ApiRequestError({
+      message: `Backend returned HTTP ${response.status} on ${endpoint}${text ? `: ${text}` : ""}`,
+      status: response.status,
+      endpoint,
+    });
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = await response.json();
+  } catch {
+    throw new ApiRequestError({
+      message: `Invalid JSON returned from ${endpoint}.`,
+      endpoint,
+      isValidationError: true,
+    });
+  }
+
+  if (options?.validate) {
+    try {
+      return options.validate(parsed);
+    } catch (err) {
+      throw new ApiRequestError({
+        message: err instanceof Error ? err.message : `Schema validation failed on ${endpoint}.`,
+        endpoint,
+        isValidationError: true,
+      });
+    }
+  }
+
+  return parsed as TRes;
+}
+
+/**
+ * Evaluates a blinded OPRF element against /v1/oprf/evaluate.
+ * In live mode, never falls back silently to mock success on failure.
+ */
+export async function evaluateOprf(
+  req: OprfEvaluateRequest,
+  mode: ApiMode = getApiMode(),
+  options?: { timeoutMs?: number; signal?: AbortSignal }
+): Promise<OprfEvaluateResponse> {
+  if (mode === "live") {
+    return postJson<OprfEvaluateRequest, OprfEvaluateResponse>("/v1/oprf/evaluate", req, {
+      ...options,
+      validate: validateOprfEvaluateResponse,
+    });
+  }
+
+  const encoder = new TextEncoder();
+  const data = encoder.encode(`mock-oprf-eval:${req.blinded_element}`);
+  const hashBuf = await crypto.subtle.digest("SHA-256", data);
+  const hashHex = Array.from(new Uint8Array(hashBuf))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+
+  return {
+    evaluated_element: hashHex,
+    eval_ms: 1.4,
+  };
+}
+
+/**
+ * Queries pre-PIN risk score at POST /v1/risk/score.
+ * In live mode, errors propagate as ApiRequestError so UI moves to RISK_UNAVAILABLE
+ * and never represents unknown risk as safe.
+ */
+export async function fetchRiskScore(
+  req: RiskScoreRequest,
+  options?: {
+    mode?: ApiMode;
+    mockRecipientVpa?: string;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  }
+): Promise<RiskScoreResponse> {
+  const mode = options?.mode ?? getApiMode();
+  if (mode === "live") {
+    return postJson<RiskScoreRequest, RiskScoreResponse>("/v1/risk/score", req, {
+      timeoutMs: options?.timeoutMs,
+      signal: options?.signal,
+      validate: validateRiskScoreResponse,
+    });
+  }
+
+  const recipient = ALL_DEMO_RECIPIENTS.find(
+    (r) => r.vpa.toLowerCase() === (options?.mockRecipientVpa || "").toLowerCase()
+  );
+
+  const profile =
+    recipient?._mockRiskProfile ?? inferHeuristicMockProfile(options?.mockRecipientVpa, req.amount);
+
+  if (profile === "VELOCITY_MULE") {
+    return {
+      dst_pprt: req.dst_pprt,
+      risk_score: 0.87,
+      risk_tier: "HIGH",
+      cooling_off_seconds: 10,
+      latency_ms: 14.2,
+      reason_codes: ["HIGH_PASSTHROUGH_VELOCITY_15M", "2_HOP_MULE_TAINT_PROXIMITY"],
+      graph_context: {
+        hops_to_flagged: 2,
+        passthrough_ratio_15m: 0.92,
+        taint_score: 0.64,
+      },
+    };
+  }
+
+  if (profile === "LAYERING_NODE") {
+    return {
+      dst_pprt: req.dst_pprt,
+      risk_score: 0.79,
+      risk_tier: "HIGH",
+      cooling_off_seconds: 10,
+      latency_ms: 16.8,
+      reason_codes: [
+        "3_HOP_MULE_TAINT_PROXIMITY",
+        "RAPID_FAN_OUT_HOLD_TIME_UNDER_45S",
+      ],
+      graph_context: {
+        hops_to_flagged: 3,
+        passthrough_ratio_15m: 0.88,
+        taint_score: 0.56,
+      },
+    };
+  }
+
+  return {
+    dst_pprt: req.dst_pprt,
+    risk_score: 0.06,
+    risk_tier: "LOW",
+    cooling_off_seconds: 0,
+    latency_ms: 9.4,
+    reason_codes: ["LOW_VELOCITY_ESTABLISHED_COUNTERPARTY"],
+    graph_context: {
+      hops_to_flagged: null,
+      passthrough_ratio_15m: 0.12,
+      taint_score: 0.02,
+    },
+  };
+}
+
+function inferHeuristicMockProfile(
+  vpa: string | undefined,
+  amount: number
+): "SAFE" | "VELOCITY_MULE" | "LAYERING_NODE" {
+  const lower = (vpa || "").toLowerCase();
+  if (lower.includes("mule") || lower.includes("rohan")) return "VELOCITY_MULE";
+  if (lower.includes("nodec") || lower.includes("layer") || lower.includes("kiran")) {
+    return "LAYERING_NODE";
+  }
+  if (amount >= 50000) return "VELOCITY_MULE";
+  return "SAFE";
+}
+
+/**
+ * Ingests a settled simulated transaction at POST /v1/tx/ingest.
+ * Cancelled transactions must never call this function.
+ */
+export async function ingestSettledTransaction(
+  req: TxIngestRequest,
+  mode: ApiMode = getApiMode(),
+  options?: { timeoutMs?: number; signal?: AbortSignal }
+): Promise<TxIngestResponse> {
+  if (mode === "live") {
+    return postJson<TxIngestRequest, TxIngestResponse>("/v1/tx/ingest", req, options);
+  }
+
+  return {
+    status: "accepted_mock",
+    tx_id: req.tx_id,
+  };
+}
