@@ -116,8 +116,8 @@ export function QRScanner() {
 
         const selectedDevice = videoDevices[activeDeviceIndex];
         const constraints: MediaStreamConstraints = selectedDevice?.deviceId
-          ? { video: { deviceId: { exact: selectedDevice.deviceId } } }
-          : { video: { facingMode: { ideal: "environment" } } };
+          ? { video: { deviceId: { exact: selectedDevice.deviceId } }, audio: false }
+          : { video: { facingMode: { ideal: "environment" } }, audio: false };
 
         const stream = await navigator.mediaDevices.getUserMedia(constraints);
         if (cancelled) {
@@ -286,6 +286,13 @@ export function QRScanner() {
               <CameraOff className="w-8 h-8 text-[#F9AB00] mx-auto" />
               <div className="text-[13px] font-medium">Camera unavailable</div>
               <p className="text-[11px] text-white/70">{cameraError}</p>
+              <button
+                type="button"
+                onClick={() => setActiveDeviceIndex((idx) => idx)}
+                className="mt-1 px-3 py-1.5 rounded-full bg-[#0B57D0] text-white text-[11px] font-medium hover:bg-[#0948B3] cursor-pointer"
+              >
+                Enable Camera
+              </button>
             </div>
           ) : (
             <video
@@ -343,7 +350,7 @@ export function QRScanner() {
       {/* Bottom disclaimer */}
       <div className="px-5 pb-5 text-center shrink-0">
         <p className="text-[11px] text-white/60">
-          Scan any UPI QR code • Simulation mode only
+          Scan a UPI QR code • Simulation mode only
         </p>
       </div>
     </div>
