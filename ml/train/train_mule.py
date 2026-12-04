@@ -177,7 +177,10 @@ def choose_cutoffs(y: np.ndarray, p: np.ndarray, high_precision: float, friction
     ps, ys = p[order], y[order]
     tp = np.cumsum(ys)
     prec = tp / np.arange(1, len(ys) + 1)
-    ok = np.where(prec >= high_precision)[0]
+    # Isotonic scores come in tied steps and "p >= th" takes a whole step, so only the
+    # last position of each step is a threshold that can actually be applied.
+    step_end = np.append(ps[1:] != ps[:-1], True)
+    ok = np.where((prec >= high_precision) & step_end)[0]
     if len(ok):
         high = float(ps[ok.max()])
     else:
