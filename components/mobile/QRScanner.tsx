@@ -76,7 +76,7 @@ export function QRScanner() {
           phone: "Unverified",
           initials,
           avatarColor: "#0B57D0",
-          category: "BUSINESS",
+          category: "merchant",
         };
 
         selectRecipient(recipient, "AMOUNT");

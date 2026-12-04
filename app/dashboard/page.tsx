@@ -210,12 +210,17 @@ export default function DashboardPage() {
   }, [isLiveMode]);
 
   useEffect(() => {
-    void hydrateLiveGraph();
     if (!isLiveMode) return;
+    const initTimer = setTimeout(() => {
+      void hydrateLiveGraph();
+    }, 0);
     const pollTimer = setInterval(() => {
       void hydrateLiveGraph();
     }, 4000);
-    return () => clearInterval(pollTimer);
+    return () => {
+      clearTimeout(initTimer);
+      clearInterval(pollTimer);
+    };
   }, [hydrateLiveGraph, isLiveMode]);
 
   const handleSseEvent = useCallback((event: ParsedSseEvent) => {
@@ -525,7 +530,6 @@ export default function DashboardPage() {
     });
   };
 
-  const [isSimulatingChain, setIsSimulatingChain] = useState(false);
   const [isSimulatingScenario, setIsSimulatingScenario] = useState(false);
 
   const handleSimulateScenario = async (tier: ScenarioTier) => {
@@ -541,14 +545,10 @@ export default function DashboardPage() {
       setMetrics((prev) => ({
         ...prev,
         riskChecks: prev.riskChecks + 1,
-        highRiskInterventions:
+        highRiskAssessments:
           res.risk_tier === "HIGH"
-            ? prev.highRiskInterventions + 1
-            : prev.highRiskInterventions,
-        mediumRiskAlerts:
-          res.risk_tier === "MEDIUM"
-            ? prev.mediumRiskAlerts + 1
-            : prev.mediumRiskAlerts,
+            ? prev.highRiskAssessments + 1
+            : prev.highRiskAssessments,
         completedPayments:
           res.risk_tier === "LOW"
             ? prev.completedPayments + 1
@@ -570,7 +570,7 @@ export default function DashboardPage() {
             latencyMs: 12.1,
             status:
               res.risk_tier === "HIGH"
-                ? "BLOCKED"
+                ? "CANCELLED"
                 : res.risk_tier === "MEDIUM"
                 ? "COOLING_OFF"
                 : "COMPLETED",
