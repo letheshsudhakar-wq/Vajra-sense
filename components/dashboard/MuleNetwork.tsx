@@ -170,73 +170,32 @@ export const INITIAL_GRAPH_LINKS: GraphLink[] = [
   },
 ];
 
-const DEMO_POSITIONS: Record<string, { fx: number; fy: number; shortId: string; hopText: string }> = {
-  U: { fx: -210, fy: -35, shortId: "U", hopText: "Origin" },
-  A: { fx: -70, fy: -35, shortId: "A", hopText: "Hop 1" },
-  B: { fx: 70, fy: -35, shortId: "B", hopText: "Hop 2" },
-  C: { fx: 210, fy: -35, shortId: "C", hopText: "Hop 3" },
-  M1: { fx: -140, fy: 95, shortId: "V", hopText: "Baseline" },
+const DEMO_LAYERS = new Map([["U", 0], ["A", 1], ["B", 2], ["C", 3], ["M1", 1]]);
+const LAYER_NAMES = ["Payer", "Entry mule", "Aggregator / layering", "Cashout mule"];
+const RISK_COLORS: Record<RiskTier, string> = {
+  LOW: "#34D399",
+  MEDIUM: "#D4A853",
+  HIGH: "#E05C65",
+  UNKNOWN: "#64748B",
 };
+const NODE_RADIUS = 17;
+const COLUMN_GAP = 148;
+const ROW_GAP = 84;
+
+interface GraphPosition {
+  x: number;
+  y: number;
+  column: number;
+}
+
+function endpointId(endpoint: unknown) {
+  return typeof endpoint === "object" && endpoint !== null && "id" in endpoint
+    ? endpoint.id
+    : endpoint;
+}
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type ForceGraphRef = any;
-
-interface CollidableSimNode {
-  x?: number;
-  y?: number;
-  vx?: number;
-  vy?: number;
-}
-
-/**
- * Lightweight D3-compatible collision force ensuring nodes stay separated
- * by at least `radius * 2` without requiring a direct `d3-force` import.
- */
-function createCollideForce(radius: number) {
-  let simNodes: CollidableSimNode[] = [];
-  const minDist = radius * 2;
-
-  const force = (alpha: number) => {
-    for (let i = 0; i < simNodes.length; i++) {
-      const a = simNodes[i];
-      const ax = a.x ?? 0;
-      const ay = a.y ?? 0;
-      for (let j = i + 1; j < simNodes.length; j++) {
-        const b = simNodes[j];
-        const dx = ax - (b.x ?? 0) || 0.01;
-        const dy = ay - (b.y ?? 0) || 0.01;
-        const dist = Math.hypot(dx, dy);
-        if (dist > 0 && dist < minDist) {
-          const push = ((minDist - dist) / dist) * alpha * 0.55;
-          const px = dx * push;
-          const py = dy * push;
-          a.vx = (a.vx ?? 0) + px;
-          a.vy = (a.vy ?? 0) + py;
-          b.vx = (b.vx ?? 0) - px;
-          b.vy = (b.vy ?? 0) - py;
-        }
-      }
-    }
-  };
-
-  force.initialize = (nodesList: CollidableSimNode[]) => {
-    simNodes = nodesList || [];
-  };
-
-  return force;
-}
-
-function getHopLayer(node: GraphNode, links: GraphLink[]): number {
-  if (typeof node.hopsToFlagged === "number" && Number.isFinite(node.hopsToFlagged)) {
-    return Math.min(3, Math.max(0, Math.round(node.hopsToFlagged)));
-  }
-  if (node.riskTier === "HIGH") return 3;
-  if (node.riskTier === "MEDIUM") return 2;
-  const hasIncoming = links.some((l) => l.target === node.id);
-  const hasOutgoing = links.some((l) => l.source === node.id);
-  if (hasOutgoing && !hasIncoming) return 0;
-  return 1;
-}
 
 export function MuleNetwork({
   nodes,
@@ -277,118 +236,79 @@ export function MuleNetwork({
     return nodes[nodes.length - 1] ?? nodes[0] ?? null;
   }, [nodes, selectedNodeId]);
 
-  const isDemoTopology = useMemo(
-    () => nodes.every((n) => n.id in DEMO_POSITIONS),
-    [nodes]
-  );
+  const isDemoTopology = nodes.length > 0 && nodes.every((node) => DEMO_LAYERS.has(node.id));
+  const positionsByMode = useRef<Record<GraphViewMode, Map<string, GraphPosition>>>({
+    mule: new Map(),
+    all: new Map(),
+  });
 
   const graphData = useMemo(() => {
-    if (isDemoTopology) {
-      return {
-        nodes: nodes.map((n) => {
-          const demoPos = DEMO_POSITIONS[n.id];
-          return demoPos ? { ...n, fx: demoPos.fx, fy: demoPos.fy } : { ...n };
-        }),
-        links: links.map((l) => ({ ...l })),
-      };
-    }
-
-    // Columns follow explicit cascade layer (0=Payer, 1=L1 Entry, 2=L2 Split, 3=L3 Cashout)
-    // left -> right across the canvas width, never collapsing HIGH mules into column 0.
-    const flowColumns = viewMode === "mule" ? computeFlowColumns(nodes, links) : null;
-    const columnOf = (node: GraphNode) => {
-      const explicitOrInferred = resolveCascadeLayer(node, links);
-      if (explicitOrInferred !== undefined) return explicitOrInferred;
-      const flowCol = flowColumns?.get(node.id);
-      if (typeof flowCol === "number" && flowCol > 0) return Math.min(3, flowCol);
-      return getHopLayer(node, links);
-    };
-    const layerBuckets = new Map<number, GraphNode[]>();
-    for (const node of nodes) {
-      const layer = columnOf(node);
-      const bucket = layerBuckets.get(layer) ?? [];
-      bucket.push(node);
-      layerBuckets.set(layer, bucket);
-    }
-
-    const columnCount = Math.max(4, ...Array.from(layerBuckets.keys()).map((k) => k + 1));
-    const columnGap = columnCount > 4 ? 170 : 200;
-    const positionedNodes = nodes.map((n) => {
-      const layer = columnOf(n);
-      const bucket = layerBuckets.get(layer) ?? [n];
-      const idx = Math.max(0, bucket.findIndex((item) => item.id === n.id));
-      const count = bucket.length;
-      const baseX = (layer - (columnCount - 1) / 2) * columnGap;
-      const verticalSpread = count > 1 ? Math.max(105, Math.min(135, 300 / (count - 1))) : 0;
-      const y = (idx - (count - 1) / 2) * verticalSpread;
-      const pinLayered = resolveCascadeLayer(n, links) !== undefined || viewMode === "mule";
-      return pinLayered ? { ...n, layer, x: baseX, y, fx: baseX, fy: y } : { ...n, x: baseX, y };
-    });
-
-    const nodeIdSet = new Set(positionedNodes.map((n) => n.id));
-    return {
-      nodes: positionedNodes,
-      links: links.filter((l) => nodeIdSet.has(l.source) && nodeIdSet.has(l.target)).map((l) => ({ ...l })),
-    };
-  }, [nodes, links, isDemoTopology, viewMode]);
-
-  useEffect(() => {
-    const configureForces = () => {
-      const fg = fgRef.current;
-      if (!fg || typeof fg.d3Force !== "function") return false;
-      fg.d3Force("charge")?.strength(-420);
-      fg.d3Force("link")?.distance(135);
-      fg.d3Force("collide", createCollideForce(42));
-      if (!isDemoTopology && typeof fg.d3ReheatSimulation === "function") {
-        fg.d3ReheatSimulation();
+    const positions = positionsByMode.current[viewMode];
+    const newNodes = nodes.filter((node) => !positions.has(node.id));
+    if (newNodes.length > 0) {
+      const rowsByColumn = new Map<number, number>();
+      for (const { column } of positions.values()) {
+        rowsByColumn.set(column, (rowsByColumn.get(column) ?? 0) + 1);
       }
-      return true;
-    };
-
-    if (!configureForces()) {
-      const timer = setTimeout(() => {
-        configureForces();
-      }, 90);
-      return () => clearTimeout(timer);
+      const flowColumns = viewMode === "mule" ? computeFlowColumns(nodes, links) : null;
+      // The filtered view may normalize layers for its own summary.
+      const sourceLayers = new Map(allNodes?.map(({ id, layer }) => [id, layer]));
+      newNodes.sort((a, b) => a.id.localeCompare(b.id, "en"));
+      for (const node of newNodes) {
+        const layer = sourceLayers.get(node.id) ?? node.layer;
+        const column = flowColumns
+          ? (isDemoTopology ? DEMO_LAYERS.get(node.id) : undefined)
+            ?? (typeof layer === "number" && Number.isFinite(layer)
+              ? Math.max(0, Math.round(layer))
+              : resolveCascadeLayer(node, links) ?? flowColumns.get(node.id) ?? 0)
+          : positions.size % 4;
+        const row = rowsByColumn.get(column) ?? 0;
+        positions.set(node.id, { column, x: column * COLUMN_GAP, y: row * ROW_GAP });
+        rowsByColumn.set(column, row + 1);
+      }
     }
-  }, [graphData, isDemoTopology]);
 
-  const lastFitSigRef = useRef<string>("");
+    const positionedNodes = nodes.map((node) => {
+      const { x, y, column } = positions.get(node.id)!;
+      return { ...node, x, y, fx: x, fy: y, displayLayer: viewMode === "mule" ? column : undefined };
+    });
+    const nodeIds = new Set(nodes.map((node) => node.id));
+    const pairCounts = new Map<string, number>();
+    const visibleLinks = links
+      .filter(({ source, target }) => nodeIds.has(source) && nodeIds.has(target))
+      .map((link) => {
+        const forward = link.source <= link.target;
+        const pair = JSON.stringify(forward ? [link.source, link.target] : [link.target, link.source]);
+        const index = pairCounts.get(pair) ?? 0;
+        pairCounts.set(pair, index + 1);
+        const offset = Math.ceil(index / 2) * (index % 2 === 0 ? -1 : 1);
+        const curvature = link.source === link.target
+          ? 0.45 + index * 0.12
+          : offset * 0.16 * (forward ? 1 : -1);
+        return { ...link, curvature };
+      });
+    return { nodes: positionedNodes, links: visibleLinks };
+  }, [nodes, links, isDemoTopology, viewMode, allNodes]);
+
+  const visibleLayers = [...new Set(graphData.nodes.flatMap(({ displayLayer }) =>
+    displayLayer === undefined ? [] : [displayLayer]
+  ))];
+  const selectedLayer = graphData.nodes.find((node) => node.id === selectedNode?.id)?.displayLayer;
+  const lastFittedGraph = useRef<ForceGraphRef>(null);
 
   const fitGraph = useCallback(() => {
-    if (!fgRef.current) return;
-    fgRef.current.zoomToFit(320, 52);
+    fgRef.current?.zoomToFit(0, 66);
   }, []);
 
   useEffect(() => {
-    const updateSize = () => {
-      if (containerRef.current) {
-        setWidth(Math.max(280, containerRef.current.clientWidth));
-      }
-    };
+    const container = containerRef.current;
+    if (!container) return;
+    const updateSize = () => setWidth(Math.max(280, container.clientWidth));
     updateSize();
-    window.addEventListener("resize", updateSize);
-    return () => window.removeEventListener("resize", updateSize);
+    const observer = new ResizeObserver(updateSize);
+    observer.observe(container);
+    return () => observer.disconnect();
   }, []);
-
-  useEffect(() => {
-    if (nodes.length === 0) {
-      lastFitSigRef.current = "";
-      return;
-    }
-    const sig = `${nodes.length}:${links.length > 0 ? 1 : 0}:${viewMode}`;
-    if (lastFitSigRef.current === sig) return;
-    lastFitSigRef.current = sig;
-    const timer = setTimeout(() => fitGraph(), 140);
-    return () => clearTimeout(timer);
-  }, [nodes.length, links.length, viewMode, fitGraph]);
-
-  const getNodeColor = (tier: RiskTier) => {
-    if (tier === "HIGH") return "#EF4444";
-    if (tier === "MEDIUM") return "#F59E0B";
-    if (tier === "UNKNOWN") return "#71717A";
-    return "#22C55E";
-  };
 
   const getLinkTier = (link: Pick<GraphLink, "riskTier" | "riskScore" | "isMuleEdge">): RiskTier => {
     if (link.riskTier === "HIGH" || link.riskTier === "MEDIUM" || link.riskTier === "LOW") {
@@ -414,11 +334,14 @@ export function MuleNetwork({
     fgRef.current.zoom(Math.max(0.5, current * 0.8), 220);
   };
 
-  const handleResetView = () => {
-    if (!fgRef.current) return;
-    fgRef.current.centerAt(0, 15, 250);
-    setTimeout(() => fitGraph(), 260);
-  };
+  const linkIsConnected = (link: { source?: unknown; target?: unknown }) =>
+    selectedNode !== null &&
+    (endpointId(link.source) === selectedNode.id || endpointId(link.target) === selectedNode.id);
+
+  const linkColor = (link: { source?: unknown; target?: unknown; status?: GraphLink["status"] }) =>
+    linkIsConnected(link)
+      ? link.status === "HELD" ? RISK_COLORS.MEDIUM : "#60A5FA"
+      : "#475569";
 
   const incomingLinks = selectedNode
     ? links.filter((l) => l.target === selectedNode.id)
@@ -463,30 +386,17 @@ export function MuleNetwork({
               ))}
             </div>
           )}
-          <div className="flex items-center gap-3 text-[11px]">
-            <span className="inline-flex items-center gap-1 text-[#22C55E]">
-              <span className="w-2 h-2 rounded-full bg-[#22C55E]" /> Low
-            </span>
-            <span className="inline-flex items-center gap-1 text-[#F59E0B]">
-              <span className="w-2 h-2 rounded-full bg-[#F59E0B]" /> Medium
-            </span>
-            <span className="inline-flex items-center gap-1 text-[#EF4444]">
-              <span className="w-2 h-2 rounded-full bg-[#EF4444]" /> High
-            </span>
-            <span className="inline-flex items-center gap-1 text-[#71717A]">
-              <span className="w-2 h-2 rounded-full bg-[#71717A]" /> Unknown
-            </span>
+          <div className="flex items-center gap-3 text-[11px] text-[#94A3B8]">
+            {(["LOW", "MEDIUM", "HIGH", "UNKNOWN"] as const).map((tier) => (
+              <span key={tier} className="inline-flex items-center gap-1">
+                <span className="h-2 w-2 rounded-full" style={{ backgroundColor: RISK_COLORS[tier] }} />
+                {tier[0] + tier.slice(1).toLowerCase()}
+              </span>
+            ))}
           </div>
         </div>
 
-        <div
-          className="bg-[#09090B] relative"
-          style={{
-            backgroundImage:
-              "radial-gradient(rgba(161, 161, 170, 0.14) 1px, transparent 1px)",
-            backgroundSize: "18px 18px",
-          }}
-        >
+        <div className="relative bg-[#0D1117]">
           {/* Graph Controls */}
           <div className="absolute top-3 right-3 z-10 flex items-center gap-1 bg-[#18181B]/95 border border-[#27272A] rounded-lg p-1">
             <button
@@ -518,7 +428,7 @@ export function MuleNetwork({
             </button>
             <button
               type="button"
-              onClick={handleResetView}
+              onClick={fitGraph}
               title="Reset graph view"
               aria-label="Reset graph view"
               className="p-1.5 rounded hover:bg-slate-800 text-slate-300 hover:text-white cursor-pointer"
@@ -554,234 +464,105 @@ export function MuleNetwork({
             </div>
           ) : (
             <ForceGraph2D
-            ref={fgRef}
-            width={width}
-            height={380}
-            graphData={graphData}
-            backgroundColor="rgba(0,0,0,0)"
-            minZoom={0.35}
-            maxZoom={3}
-            cooldownTicks={isDemoTopology ? 0 : 120}
-            nodeRelSize={14}
-            linkDirectionalArrowLength={6}
-            linkDirectionalArrowRelPos={0.86}
-            linkDirectionalParticles={(link) => ((link as GraphLink).status === "HELD" ? 0 : 2)}
-            linkLineDash={(link) => ((link as GraphLink).status === "HELD" ? [5, 4] : null)}
-            linkDirectionalParticleWidth={2.5}
-            linkDirectionalParticleColor={(link) => {
-              const tier = getLinkTier(link as GraphLink);
-              return tier === "HIGH" ? "#FF4757" : tier === "MEDIUM" ? "#F59E0B" : "#00D4AA";
-            }}
-            linkWidth={(link) => {
-              const tier = getLinkTier(link as GraphLink);
-              return tier === "HIGH" ? 2.4 : tier === "MEDIUM" ? 2.0 : 1.4;
-            }}
-            linkColor={(link) => {
-              const gl = link as GraphLink;
-              if (gl.status === "HELD") return "rgba(250, 204, 21, 0.8)";
-              const tier = getLinkTier(gl);
-              if (tier === "HIGH") return "rgba(255, 71, 87, 0.65)";
-              if (tier === "MEDIUM") return "rgba(245, 158, 11, 0.65)";
-              return "rgba(0, 212, 170, 0.45)";
-            }}
-            linkCanvasObjectMode={() => "after"}
-            linkCanvasObject={(linkObj, ctx) => {
-              const link = linkObj as unknown as {
-                source: { x?: number; y?: number };
-                target: { x?: number; y?: number };
-                amount?: number;
-                hop?: number | null;
-                riskTier?: RiskTier;
-                riskScore?: number | null;
-                isMuleEdge?: boolean;
-                status?: string;
-              };
-              if (
-                typeof link.source?.x !== "number" ||
-                typeof link.source?.y !== "number" ||
-                typeof link.target?.x !== "number" ||
-                typeof link.target?.y !== "number" ||
-                typeof link.amount !== "number"
-              ) {
-                return;
-              }
-              const midX = (link.source.x + link.target.x) / 2;
-              const midY = (link.source.y + link.target.y) / 2 - 9;
-              const held = link.status === "HELD";
-              const tier = getLinkTier({
-                riskTier: link.riskTier,
-                riskScore: link.riskScore,
-                isMuleEdge: Boolean(link.isMuleEdge),
-              });
-              const hopPrefix =
-                typeof link.hop === "number" && Number.isFinite(link.hop)
-                  ? `H${link.hop} · `
-                  : "";
-              const text = `${held ? "HELD " : hopPrefix}₹${formatInr(link.amount)}`;
-
-              ctx.save();
-              ctx.font = "600 9px sans-serif";
-              const textW = ctx.measureText(text).width;
-              ctx.fillStyle = "rgba(8, 13, 24, 0.88)";
-              ctx.fillRect(midX - textW / 2 - 4, midY - 7, textW + 8, 13);
-              ctx.textAlign = "center";
-              ctx.textBaseline = "middle";
-              ctx.fillStyle = held
-                ? "#FACC15"
-                : tier === "HIGH"
-                  ? "#FCA5A5"
-                  : tier === "MEDIUM"
-                    ? "#FCD34D"
-                    : "#6EE7B7";
-              ctx.fillText(text, midX, midY);
-              ctx.restore();
-            }}
-            nodeCanvasObject={(nodeObj, ctx) => {
-              const node = nodeObj as GraphNode & { x?: number; y?: number };
-              const x = node.x ?? 0;
-              const y = node.y ?? 0;
-              const radius = 15;
-              const color = getNodeColor(node.riskTier);
-              const isSelected = selectedNode ? node.id === selectedNode.id : false;
-              const demoMeta = DEMO_POSITIONS[node.id];
-              const resolvedLayer = resolveCascadeLayer(node, links);
-              const layerTag =
-                resolvedLayer === 1
-                  ? "L1 ENTRY"
-                  : resolvedLayer === 2
-                    ? "L2 SPLIT"
-                    : resolvedLayer === 3
-                      ? "L3 CASHOUT"
-                      : resolvedLayer === 0
-                        ? "L0 PAYER"
-                        : null;
-              const shortId =
-                demoMeta?.shortId ??
-                (resolvedLayer === 1
-                  ? "L1"
-                  : resolvedLayer === 2
-                    ? "L2"
-                    : resolvedLayer === 3
-                      ? "L3"
-                      : resolvedLayer === 0
-                        ? "L0"
-                        : node.id.slice(0, 2).toUpperCase());
-              const hopText =
-                demoMeta?.hopText ??
-                layerTag ??
-                (node.hopsToFlagged !== null ? `Hop ${node.hopsToFlagged}` : "Node");
-              const hasPersona = Boolean(node.label) && !node.label.startsWith("pprt_");
-              const compactPprt =
-                demoMeta || hasPersona
-                  ? node.label.length > 22
-                    ? `${node.label.slice(0, 21)}…`
-                    : node.label
-                  : node.id.length > 10
-                  ? `${node.id.slice(0, 4)}...${node.id.slice(-4)}`
-                  : node.id;
-              const compactTier = node.riskTier === "MEDIUM" ? "MED" : node.riskTier;
-              const badgeText = demoMeta
-                ? hopText
-                : node.isHub
-                  ? "hub"
-                  : layerTag
-                    ? `${compactTier} · ${layerTag}`
-                    : node.knownMule
-                      ? `${compactTier} · bank-flagged`
-                      : node.liveRing
-                        ? `${compactTier} · live ring`
-                        : `${compactTier} · ${hopText}`;
-
-              ctx.save();
-
-              // Subtle outer glow
-              ctx.shadowColor = color;
-              ctx.shadowBlur = isSelected ? 16 : 8;
-
-              // Node shape: hubs (merchants) are squares, accounts are circles
-              ctx.beginPath();
-              if (node.isHub) {
-                ctx.rect(x - radius * 0.85, y - radius * 0.85, radius * 1.7, radius * 1.7);
-              } else {
-                ctx.arc(x, y, radius, 0, 2 * Math.PI, false);
-              }
-              ctx.fillStyle = "#111C2E";
-              ctx.fill();
-
-              // Risk-colored border
-              ctx.shadowBlur = 0;
-              ctx.lineWidth = node.knownMule ? 4 : 2.2;
-              ctx.strokeStyle = node.isHub ? "#71717A" : color;
-              ctx.stroke();
-
-              // Held account: amber dashed ring
-              if (node.held) {
-                ctx.beginPath();
-                ctx.setLineDash([3, 3]);
-                ctx.arc(x, y, radius + 8, 0, 2 * Math.PI, false);
-                ctx.lineWidth = 2;
-                ctx.strokeStyle = "#FACC15";
-                ctx.stroke();
-                ctx.setLineDash([]);
-                ctx.font = "700 8px sans-serif";
+              key={viewMode}
+              ref={fgRef}
+              width={width}
+              height={380}
+              graphData={graphData}
+              backgroundColor="#0D1117"
+              minZoom={0.35}
+              maxZoom={3}
+              cooldownTicks={0}
+              nodeRelSize={NODE_RADIUS}
+              nodeVal={1}
+              linkDirectionalArrowLength={7}
+              linkDirectionalArrowRelPos={0.92}
+              linkDirectionalArrowColor={linkColor}
+              linkColor={linkColor}
+              linkWidth={(link) => linkIsConnected(link) ? 1.8 : 1.15}
+              linkCurvature={(link) => link.curvature}
+              linkLineDash={(link) => link.status === "HELD" ? [5, 4] : null}
+              linkLabel={(link) => (link.status === "HELD" ? "Held \u00b7 \u20b9" : "\u20b9") + formatInr(link.amount)}
+              onEngineStop={() => {
+                const graph = fgRef.current;
+                if (!graph || lastFittedGraph.current === graph) return;
+                lastFittedGraph.current = graph;
+                fitGraph();
+              }}
+              onRenderFramePre={(ctx) => {
+                ctx.save();
                 ctx.textAlign = "center";
-                ctx.textBaseline = "bottom";
-                ctx.fillStyle = "#FACC15";
-                ctx.fillText("ON HOLD", x, y - radius - 10);
-              }
-
-              // Folded-away counterparties
-              if ((node.hiddenNeighbours ?? 0) > 0) {
-                const t = `+${node.hiddenNeighbours}`;
-                ctx.font = "700 8px sans-serif";
-                const w = ctx.measureText(t).width + 6;
-                ctx.fillStyle = "#27272A";
-                ctx.fillRect(x + radius - 2, y - radius - 2, w, 11);
-                ctx.fillStyle = "#D4D4D8";
-                ctx.textAlign = "left";
-                ctx.textBaseline = "top";
-                ctx.fillText(t, x + radius + 1, y - radius - 0.5);
-              }
-
-              // Selected outer ring
-              if (isSelected) {
+                ctx.font = "600 11px sans-serif";
+                ctx.fillStyle = "#94A3B8";
+                ctx.strokeStyle = "#263242";
+                ctx.lineWidth = 1;
+                for (const layer of visibleLayers) {
+                  const x = layer * COLUMN_GAP;
+                  const name = LAYER_NAMES[layer];
+                  ctx.fillText("L" + layer + (name ? " \u00b7 " + name : ""), x, -44, COLUMN_GAP - 12);
+                  ctx.beginPath();
+                  ctx.moveTo(x - COLUMN_GAP / 2 + 10, -34);
+                  ctx.lineTo(x + COLUMN_GAP / 2 - 10, -34);
+                  ctx.stroke();
+                }
+                ctx.restore();
+              }}
+              nodeCanvasObject={(node, ctx) => {
+                if (node.x === undefined || node.y === undefined) return;
+                const { x, y } = node;
+                const color = RISK_COLORS[node.riskTier as RiskTier];
+                ctx.save();
                 ctx.beginPath();
-                ctx.arc(x, y, radius + 4.5, 0, 2 * Math.PI, false);
-                ctx.lineWidth = 1.6;
+                ctx.arc(x, y, NODE_RADIUS, 0, 2 * Math.PI);
+                ctx.fillStyle = "#1C2430";
+                ctx.fill();
                 ctx.strokeStyle = color;
+                ctx.lineWidth = 1.5;
                 ctx.stroke();
-              }
 
-              // Short identifier inside node
-              ctx.font = "700 11px sans-serif";
-              ctx.textAlign = "center";
-              ctx.textBaseline = "middle";
-              ctx.textAlign = "center";
-              ctx.textBaseline = "middle";
-              ctx.fillStyle = "#F8FAFC";
-              ctx.fillText(shortId, x, y);
+                if (node.id === selectedNode?.id || node.held) {
+                  ctx.beginPath();
+                  ctx.arc(x, y, NODE_RADIUS + 4, 0, 2 * Math.PI);
+                  ctx.strokeStyle = node.id === selectedNode?.id ? "#60A5FA" : RISK_COLORS.MEDIUM;
+                  if (node.held) ctx.setLineDash([3, 3]);
+                  ctx.stroke();
+                }
 
-              // Compact PPRT badge below circle
-              ctx.font = "600 9.5px monospace";
-              ctx.textBaseline = "top";
-              const labelW = ctx.measureText(compactPprt).width;
-              ctx.fillStyle = "rgba(8, 13, 24, 0.86)";
-              ctx.fillRect(x - labelW / 2 - 4, y + radius + 4, labelW + 8, 13);
-              ctx.fillStyle = "#E2E8F0";
-              ctx.fillText(compactPprt, x, y + radius + 5.5);
+                ctx.textAlign = "center";
+                ctx.textBaseline = "middle";
+                ctx.font = "600 11px sans-serif";
+                ctx.fillStyle = "#E2E8F0";
+                if (node.displayLayer !== undefined) {
+                  ctx.fillText("L" + node.displayLayer, x, y, NODE_RADIUS * 1.6);
+                } else {
+                  ctx.beginPath();
+                  ctx.arc(x, y, 3, 0, 2 * Math.PI);
+                  ctx.fillStyle = color;
+                  ctx.fill();
+                }
 
-              // Compact tier + hop badge below PPRT
-              ctx.font = "600 8px sans-serif";
-              ctx.fillStyle = demoMeta ? "#94A3B8" : color;
-              ctx.fillText(badgeText, x, y + radius + 19);
-
-              ctx.restore();
-            }}
-            onNodeClick={(nodeObj) => {
-              const found = nodes.find((n) => n.id === (nodeObj as GraphNode).id);
-              if (found) setSelectedNodeId(found.id);
-            }}
-          />
+                ctx.textBaseline = "top";
+                ctx.fillStyle = "#E2E8F0";
+                ctx.font = "600 12px sans-serif";
+                ctx.fillText(node.label, x, y + NODE_RADIUS + 8, COLUMN_GAP - 14);
+                ctx.font = "11px sans-serif";
+                ctx.fillStyle = "#94A3B8";
+                ctx.fillText(
+                  [node.held ? "On hold" : node.riskTier, node.hiddenNeighbours ? "+" + node.hiddenNeighbours + " hidden" : ""]
+                    .filter(Boolean).join(" \u00b7 "),
+                  x, y + NODE_RADIUS + 23, COLUMN_GAP - 14
+                );
+                ctx.restore();
+              }}
+              onNodeDrag={(node) => {
+                const position = positionsByMode.current[viewMode].get(String(node.id));
+                if (position && node.x !== undefined && node.y !== undefined) {
+                  position.x = node.x;
+                  position.y = node.y;
+                }
+              }}
+              onNodeClick={(node) => setSelectedNodeId(String(node.id))}
+            />
           )}
 
           {liveRing && (
@@ -848,15 +629,8 @@ export function MuleNetwork({
               Selected Node Details
             </span>
             <span
-              className={`px-2.5 py-0.5 rounded-full text-[11px] font-medium ${
-                selectedNode.riskTier === "HIGH"
-                  ? "bg-[#FF4757]/15 text-[#FF4757]"
-                  : selectedNode.riskTier === "MEDIUM"
-                    ? "bg-[#FFB020]/15 text-[#FFB020]"
-                    : selectedNode.riskTier === "UNKNOWN"
-                      ? "bg-slate-700/40 text-slate-300"
-                      : "bg-[#00D4AA]/15 text-[#00D4AA]"
-              }`}
+              className="rounded-full bg-[#1C2430] px-2.5 py-0.5 text-[11px] font-medium"
+              style={{ color: RISK_COLORS[selectedNode.riskTier] }}
             >
               {selectedNode.riskTier}
             </span>
@@ -965,17 +739,11 @@ export function MuleNetwork({
                 {outgoingLinks.length} / ₹{formatInr(selectedNode.totalOutflow ?? outgoingTotal)}
               </span>
             </div>
-            {typeof selectedNode.layer === "number" && (
+            {selectedLayer !== undefined && (
               <div className="flex justify-between">
                 <span className="text-slate-400">Cascade Layer:</span>
                 <span className="font-mono text-white">
-                  {selectedNode.layer === 0
-                    ? "L0 · Payer"
-                    : selectedNode.layer === 1
-                      ? "L1 · Entry Mule"
-                      : selectedNode.layer === 2
-                        ? "L2 · Aggregator Split"
-                        : "L3 · Cash-Out Kingpin"}
+                  {LAYER_NAMES[selectedLayer] ? `L${selectedLayer} · ${LAYER_NAMES[selectedLayer]}` : `L${selectedLayer}`}
                 </span>
               </div>
             )}
@@ -1057,17 +825,7 @@ export function MuleNetwork({
                       className="px-2.5 py-1.5 rounded-lg bg-[#080D18] border border-slate-800 text-[11px] flex items-center justify-between"
                     >
                       <span className="text-slate-200">{l.hopLabel}</span>
-                      <span
-                        className={
-                          l.status === "HELD"
-                            ? "text-[#FACC15]"
-                            : linkTier === "HIGH"
-                              ? "text-[#FF4757]"
-                              : linkTier === "MEDIUM"
-                                ? "text-[#F59E0B]"
-                                : "text-[#00D4AA]"
-                        }
-                      >
+                      <span style={{ color: RISK_COLORS[l.status === "HELD" ? "MEDIUM" : linkTier] }}>
                         {l.status === "HELD"
                           ? "Stopped (held)"
                           : linkTier === "HIGH"
