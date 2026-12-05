@@ -37,6 +37,8 @@ export interface GraphNode {
   outgoingCount?: number;
   totalReceived?: number;
   totalTransferred?: number;
+  totalInflow?: number;
+  totalOutflow?: number;
   lastUpdated?: string | null;
   val: number;
   /** Mule model (RBIH data) tier and calibrated probability, when the model knows this PPRT. */
@@ -52,9 +54,11 @@ export interface GraphNode {
 }
 
 export interface GraphLink {
+  txId?: string | null;
   source: string;
   target: string;
   amount: number;
+  hop?: number | null;
   hopLabel: string;
   isMuleEdge: boolean;
   status?: "PENDING" | "COMPLETED" | "CANCELLED" | "FAILED" | "HELD";
@@ -287,9 +291,13 @@ export function MuleNetwork({
       };
     }
 
-    // Columns follow the money left -> right in the mule view; otherwise Hop 0..3 columns.
+    // Columns follow explicit cascade layer (0=Payer, 1=L1 Entry, 2=L2 Split, 3=L3 Cashout)
+    // left -> right whenever present; otherwise compute flow columns or hop layer.
     const flowColumns = viewMode === "mule" ? computeFlowColumns(nodes, links) : null;
-    const columnOf = (node: GraphNode) => flowColumns?.get(node.id) ?? getHopLayer(node, links);
+    const columnOf = (node: GraphNode) =>
+      typeof node.layer === "number" && Number.isFinite(node.layer)
+        ? Math.min(3, Math.max(0, Math.round(node.layer)))
+        : (flowColumns?.get(node.id) ?? getHopLayer(node, links));
     const layerBuckets = new Map<number, GraphNode[]>();
     for (const node of nodes) {
       const layer = columnOf(node);
@@ -555,6 +563,7 @@ export function MuleNetwork({
                 source: { x?: number; y?: number };
                 target: { x?: number; y?: number };
                 amount?: number;
+                hop?: number | null;
                 isMuleEdge?: boolean;
                 status?: string;
               };
@@ -570,7 +579,11 @@ export function MuleNetwork({
               const midX = (link.source.x + link.target.x) / 2;
               const midY = (link.source.y + link.target.y) / 2 - 9;
               const held = link.status === "HELD";
-              const text = `${held ? "HELD " : ""}₹${formatInr(link.amount)}`;
+              const hopPrefix =
+                typeof link.hop === "number" && Number.isFinite(link.hop)
+                  ? `H${link.hop} · `
+                  : "";
+              const text = `${held ? "HELD " : hopPrefix}₹${formatInr(link.amount)}`;
 
               ctx.save();
               ctx.font = "600 9px sans-serif";
@@ -591,9 +604,30 @@ export function MuleNetwork({
               const color = getNodeColor(node.riskTier);
               const isSelected = selectedNode ? node.id === selectedNode.id : false;
               const demoMeta = DEMO_POSITIONS[node.id];
-              const shortId = demoMeta?.shortId ?? node.id.slice(0, 2).toUpperCase();
+              const layerTag =
+                node.layer === 1
+                  ? "L1 ENTRY"
+                  : node.layer === 2
+                    ? "L2 SPLIT"
+                    : node.layer === 3
+                      ? "L3 CASHOUT"
+                      : node.layer === 0
+                        ? "PAYER"
+                        : null;
+              const shortId =
+                demoMeta?.shortId ??
+                (node.layer === 1
+                  ? "L1"
+                  : node.layer === 2
+                    ? "L2"
+                    : node.layer === 3
+                      ? "L3"
+                      : node.layer === 0
+                        ? "U"
+                        : node.id.slice(0, 2).toUpperCase());
               const hopText =
                 demoMeta?.hopText ??
+                layerTag ??
                 (node.hopsToFlagged !== null ? `Hop ${node.hopsToFlagged}` : "Node");
               const hasPersona = Boolean(node.label) && !node.label.startsWith("pprt_");
               const compactPprt =
@@ -609,11 +643,13 @@ export function MuleNetwork({
                 ? hopText
                 : node.isHub
                   ? "hub"
-                  : node.knownMule
-                    ? `${compactTier} · bank-flagged`
-                    : node.liveRing
-                      ? `${compactTier} · live ring`
-                      : `${compactTier} · ${hopText}`;
+                  : layerTag
+                    ? `${compactTier} · ${layerTag}`
+                    : node.knownMule
+                      ? `${compactTier} · bank-flagged`
+                      : node.liveRing
+                        ? `${compactTier} · live ring`
+                        : `${compactTier} · ${hopText}`;
 
               ctx.save();
 
@@ -879,15 +915,29 @@ export function MuleNetwork({
             <div className="flex justify-between">
               <span className="text-slate-400">Incoming (Count / Amt):</span>
               <span className="font-mono text-white">
-                {incomingLinks.length} / ₹{formatInr(incomingTotal)}
+                {incomingLinks.length} / ₹{formatInr(selectedNode.totalInflow ?? incomingTotal)}
               </span>
             </div>
             <div className="flex justify-between">
               <span className="text-slate-400">Outgoing (Count / Amt):</span>
               <span className="font-mono text-white">
-                {outgoingLinks.length} / ₹{formatInr(outgoingTotal)}
+                {outgoingLinks.length} / ₹{formatInr(selectedNode.totalOutflow ?? outgoingTotal)}
               </span>
             </div>
+            {typeof selectedNode.layer === "number" && (
+              <div className="flex justify-between">
+                <span className="text-slate-400">Cascade Layer:</span>
+                <span className="font-mono text-white">
+                  {selectedNode.layer === 0
+                    ? "L0 · Payer"
+                    : selectedNode.layer === 1
+                      ? "L1 · Entry Mule"
+                      : selectedNode.layer === 2
+                        ? "L2 · Aggregator Split"
+                        : "L3 · Cash-Out Kingpin"}
+                </span>
+              </div>
+            )}
           </div>
 
           {selectedNode.reasonCodes.length > 0 && (

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Building2, BrainCircuit, Lock } from "lucide-react";
 import { fetchGraphSnapshot, getApiMode, simulateScenario } from "@/lib/api";
 import type { GraphViewMode, GraphViewSummary, LiveRing, ScenarioTier } from "@/types/api";
@@ -98,11 +98,13 @@ export default function DashboardPage() {
   const [viewMode, setViewMode] = useState<GraphViewMode>("mule");
   const [serverSummary, setServerSummary] = useState<GraphViewSummary | null>(null);
   const [liveRing, setLiveRing] = useState<LiveRing | null>(null);
+  const cascadeTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
+  const cascadeAnimatingUntilRef = useRef(0);
 
   const hydrateLiveGraph = useCallback(async () => {
     if (!isLiveMode) return;
     try {
-      const snapshot = await fetchGraphSnapshot("live", { view: viewMode, hops: 2 });
+      const snapshot = await fetchGraphSnapshot("live", { view: viewMode, hops: 3 });
       setServerSummary(snapshot.summary ?? null);
       const shortPprt = (p: string) =>
         p.length > 16 ? `${p.slice(0, 10)}...${p.slice(-4)}` : p;
@@ -126,6 +128,9 @@ export default function DashboardPage() {
           taintScore: n.taint_score,
           passthrough15m: n.passthrough_ratio_15m ?? null,
           hopsToFlagged: n.hops_to_flagged ?? null,
+          totalInflow: n.total_inflow,
+          totalOutflow: n.total_outflow,
+          layer: typeof n.layer === "number" ? n.layer : undefined,
           reasonCodes: [],
           lastUpdated: n.last_seen ?? null,
           val: tier === "HIGH" ? 11 : tier === "MEDIUM" ? 9 : 7,
@@ -184,10 +189,18 @@ export default function DashboardPage() {
         const edgeTaint = e.taint_score ?? nodeMap.get(dst)?.taintScore ?? 0;
         const isHeld = e.status === "HELD";
         hydratedLinks.push({
+          txId: e.tx_id ?? null,
           source: src,
           target: dst,
           amount: e.amount ?? 0,
-          hopLabel: isHeld ? "Held (stopped)" : e.tx_id ? "Settled" : "Edge",
+          hop: e.hop ?? null,
+          hopLabel: isHeld
+            ? "Held (stopped)"
+            : typeof e.hop === "number"
+              ? `Hop ${e.hop}`
+              : e.tx_id
+                ? "Settled"
+                : "Edge",
           isMuleEdge: edgeTier === "HIGH" || edgeTaint >= 0.75 || Boolean(e.is_fraud),
           status: isHeld ? "HELD" : "COMPLETED",
         });
@@ -229,11 +242,16 @@ export default function DashboardPage() {
       void hydrateLiveGraph();
     }, 0);
     const pollTimer = setInterval(() => {
+      if (Date.now() < cascadeAnimatingUntilRef.current) return;
       void hydrateLiveGraph();
     }, 4000);
     return () => {
       clearTimeout(initTimer);
       clearInterval(pollTimer);
+      for (const timer of cascadeTimersRef.current) {
+        clearTimeout(timer);
+      }
+      cascadeTimersRef.current = [];
     };
   }, [hydrateLiveGraph, isLiveMode]);
 
@@ -245,6 +263,11 @@ export default function DashboardPage() {
       p.length > 16 ? `${p.slice(0, 10)}...${p.slice(-4)}` : p;
 
     if (event.type === "demo_reset") {
+      for (const timer of cascadeTimersRef.current) {
+        clearTimeout(timer);
+      }
+      cascadeTimersRef.current = [];
+      cascadeAnimatingUntilRef.current = 0;
       setLiveRing(null);
       void hydrateLiveGraph();
       return;
@@ -365,6 +388,7 @@ export default function DashboardPage() {
       const src = typeof d.src_pprt === "string" ? d.src_pprt : "";
       const dst = typeof d.dst_pprt === "string" ? d.dst_pprt : "";
       const amount = typeof d.amount === "number" ? d.amount : 0;
+      const hop = typeof d.hop === "number" && Number.isFinite(d.hop) ? d.hop : 1;
       const txId = typeof d.tx_id === "string" ? d.tx_id : `TX-${Date.now()}`;
       const senderLabel = typeof d.sender_label === "string" ? d.sender_label : shortPprt(src);
       const receiverLabel = typeof d.receiver_label === "string" ? d.receiver_label : shortPprt(dst);
@@ -386,84 +410,119 @@ export default function DashboardPage() {
       const timeSource = typeof d.timestamp === "string" ? d.timestamp : event.timestamp;
       if (!src || !dst) return;
 
-      setMetrics((prev) => ({
-        ...prev,
-        completedPayments: prev.completedPayments + 1,
-      }));
-
-      setGraphNodes((prev) => {
-        const map = new Map(prev.map((n) => [n.id, n]));
-        const existingSrc = map.get(src);
-        map.set(src, {
-          id: src,
-          label: existingSrc?.label ?? senderLabel,
-          pprt: shortPprt(src),
-          role: existingSrc?.role ?? "Sender",
-          bankNode: "Live Switch",
-          riskTier: existingSrc?.riskTier ?? (senderTaint >= 0.75 ? "HIGH" : senderTaint >= 0.4 ? "MEDIUM" : "LOW"),
-          riskScore: existingSrc?.riskScore ?? senderTaint,
-          taintScore: Math.max(existingSrc?.taintScore ?? 0, senderTaint),
-          passthrough15m: existingSrc?.passthrough15m ?? null,
-          hopsToFlagged: existingSrc?.hopsToFlagged ?? null,
-          reasonCodes: existingSrc?.reasonCodes ?? [],
-          lastUpdated: timeSource ?? new Date().toISOString(),
-          val: existingSrc?.val ?? 7,
-        });
-
-        const existingDst = map.get(dst);
-        map.set(dst, {
-          id: dst,
-          label: existingDst?.label ?? receiverLabel,
-          pprt: shortPprt(dst),
-          role: existingDst?.role ?? "Recipient",
-          bankNode: "Live Switch",
-          riskTier: existingDst?.riskTier && existingDst.riskTier !== "LOW" ? existingDst.riskTier : riskTier,
-          riskScore: existingDst?.riskScore ?? taintScore,
-          taintScore: Math.max(existingDst?.taintScore ?? 0, taintScore),
-          passthrough15m: existingDst?.passthrough15m ?? null,
-          hopsToFlagged: existingDst?.hopsToFlagged ?? null,
-          reasonCodes: existingDst?.reasonCodes ?? [],
-          lastUpdated: timeSource ?? new Date().toISOString(),
-          val: riskTier === "HIGH" ? 11 : 8,
-        });
-        return Array.from(map.values());
-      });
-
-      setGraphLinks((prev) => [
-        ...prev.filter((l) => !(l.source === src && l.target === dst && l.status === "PENDING")),
-        {
-          source: src,
-          target: dst,
-          amount,
-          hopLabel: "Settled",
-          isMuleEdge: riskTier === "HIGH" || taintScore >= 0.75 || Boolean(d.is_fraud),
-          status: "COMPLETED",
-        },
-      ]);
-
-      setTxRows((prev) => {
-        const rowId = `live-${txId}`;
-        if (prev.some((r) => r.id === rowId || r.txId === txId)) {
-          return prev;
-        }
-        return [
-          {
-            id: rowId,
-            txId,
-            srcPprt: shortPprt(src),
-            dstPprt: shortPprt(dst),
-            amount,
-            tier: riskTier,
-            latencyMs: 0,
-            status: "COMPLETED",
-            timeLabel: timeSource
-              ? new Date(timeSource).toTimeString().slice(0, 8)
-              : new Date().toTimeString().slice(0, 8),
-            isMock: false,
-          },
+      const applyTxIngestedHop = () => {
+        setMetrics((prev) => ({
           ...prev,
-        ];
-      });
+          completedPayments: prev.completedPayments + 1,
+        }));
+
+        setGraphNodes((prev) => {
+          const map = new Map(prev.map((n) => [n.id, n]));
+          const existingSrc = map.get(src);
+          const inferredSrcLayer =
+            existingSrc?.layer ?? (hop === 1 ? 0 : hop === 2 ? 1 : hop === 3 ? 2 : undefined);
+          map.set(src, {
+            id: src,
+            label: existingSrc?.label ?? senderLabel,
+            pprt: shortPprt(src),
+            role: existingSrc?.role ?? "Sender",
+            bankNode: existingSrc?.bankNode ?? "Live Switch",
+            riskTier: existingSrc?.riskTier ?? (senderTaint >= 0.75 ? "HIGH" : senderTaint >= 0.4 ? "MEDIUM" : "LOW"),
+            riskScore: existingSrc?.riskScore ?? senderTaint,
+            taintScore: Math.max(existingSrc?.taintScore ?? 0, senderTaint),
+            passthrough15m: existingSrc?.passthrough15m ?? null,
+            hopsToFlagged: existingSrc?.hopsToFlagged ?? null,
+            layer: inferredSrcLayer,
+            reasonCodes: existingSrc?.reasonCodes ?? [],
+            lastUpdated: timeSource ?? new Date().toISOString(),
+            val: existingSrc?.val ?? 7,
+          });
+
+          const existingDst = map.get(dst);
+          const inferredDstLayer = existingDst?.layer ?? hop;
+          map.set(dst, {
+            id: dst,
+            label: existingDst?.label ?? receiverLabel,
+            pprt: shortPprt(dst),
+            role: existingDst?.role ?? "Recipient",
+            bankNode: existingDst?.bankNode ?? "Live Switch",
+            riskTier: existingDst?.riskTier && existingDst.riskTier !== "LOW" ? existingDst.riskTier : riskTier,
+            riskScore: existingDst?.riskScore ?? taintScore,
+            taintScore: Math.max(existingDst?.taintScore ?? 0, taintScore),
+            passthrough15m: existingDst?.passthrough15m ?? null,
+            hopsToFlagged: existingDst?.hopsToFlagged ?? null,
+            layer: inferredDstLayer,
+            reasonCodes: existingDst?.reasonCodes ?? [],
+            lastUpdated: timeSource ?? new Date().toISOString(),
+            val: riskTier === "HIGH" ? 11 : 8,
+          });
+          return Array.from(map.values());
+        });
+
+        setGraphLinks((prev) => {
+          const filtered = prev.filter(
+            (l) =>
+              !(l.source === src && l.target === dst && l.status === "PENDING") &&
+              !(l.txId && l.txId === txId)
+          );
+          return [
+            ...filtered,
+            {
+              txId,
+              source: src,
+              target: dst,
+              amount,
+              hop,
+              hopLabel: `Hop ${hop}`,
+              isMuleEdge: riskTier === "HIGH" || taintScore >= 0.75 || Boolean(d.is_fraud),
+              status: "COMPLETED",
+            },
+          ];
+        });
+
+        setTxRows((prev) => {
+          const rowId = `live-${txId}`;
+          if (prev.some((r) => r.id === rowId || r.txId === txId)) {
+            return prev;
+          }
+          return [
+            {
+              id: rowId,
+              txId,
+              srcPprt: shortPprt(src),
+              dstPprt: shortPprt(dst),
+              amount,
+              tier: riskTier,
+              latencyMs: 0,
+              status: "COMPLETED",
+              timeLabel: timeSource
+                ? new Date(timeSource).toTimeString().slice(0, 8)
+                : new Date().toTimeString().slice(0, 8),
+              isMock: false,
+            },
+            ...prev,
+          ];
+        });
+      };
+
+      const delayMs = hop >= 3 ? 800 : hop === 2 ? 400 : 0;
+      if (delayMs === 0) {
+        cascadeAnimatingUntilRef.current = Math.max(
+          cascadeAnimatingUntilRef.current,
+          Date.now() + 1100
+        );
+        applyTxIngestedHop();
+      } else {
+        cascadeAnimatingUntilRef.current = Math.max(
+          cascadeAnimatingUntilRef.current,
+          Date.now() + delayMs + 350
+        );
+        const timer = setTimeout(() => {
+          cascadeTimersRef.current = cascadeTimersRef.current.filter((t) => t !== timer);
+          applyTxIngestedHop();
+        }, delayMs);
+        cascadeTimersRef.current.push(timer);
+      }
     }
   }, [hydrateLiveGraph]);
 
@@ -472,9 +531,9 @@ export default function DashboardPage() {
     handleSseEvent
   );
 
-  // Mule layers: risky accounts and 1-2 payments around them; everything else folded into counts.
+  // Mule layers: risky accounts and 1-3 payments around them; everything else folded into counts.
   const muleView = useMemo(
-    () => (viewMode === "mule" ? computeMuleView(graphNodes, graphLinks, 2) : null),
+    () => (viewMode === "mule" ? computeMuleView(graphNodes, graphLinks, 3) : null),
     [viewMode, graphNodes, graphLinks]
   );
   const muleSummary = useMemo(() => {

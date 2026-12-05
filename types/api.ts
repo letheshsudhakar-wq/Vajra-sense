@@ -98,6 +98,8 @@ export interface GraphSnapshotNode {
   passthrough_ratio_15m: number;
   inflow_15m?: number;
   outflow_15m?: number;
+  total_inflow?: number;
+  total_outflow?: number;
   tx_count?: number;
   last_seen?: string | null;
   /** Mule model (RBIH data) tier for this PPRT, or null if the model has no score for it. */
@@ -142,6 +144,7 @@ export interface GraphSnapshotEdge {
   sender_label?: string;
   receiver_label?: string;
   amount: number;
+  hop?: number | null;
   risk_tier?: RiskTier;
   taint_score?: number;
   is_fraud?: boolean;

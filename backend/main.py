@@ -582,9 +582,11 @@ class TxIngestRequest(BaseModel):
     src_pprt: Optional[str] = Field(default=None, description="Sender PPRT hex token.")
     dst_pprt: Optional[str] = Field(default=None, description="Receiver PPRT hex token.")
     ts: Optional[int] = Field(default=None, description="Unix timestamp in seconds.")
-    # Legacy schema fields
+    # Legacy / convenience schema fields
     sender: Optional[str] = Field(default=None, description="Sender VPA, account ID, or token.")
     receiver: Optional[str] = Field(default=None, description="Receiver VPA, account ID, or token.")
+    payer: Optional[str] = Field(default=None, description="Optional payer VPA, account ID, or token.")
+    payee: Optional[str] = Field(default=None, description="Optional payee VPA, account ID, or token.")
     amount: float = Field(..., ge=0.0, description="Transaction amount.")
     is_fraud: bool = Field(
         default=False,
@@ -620,9 +622,11 @@ class TxIngestRequest(BaseModel):
 
     @model_validator(mode="after")
     def validate_endpoints_present(self) -> "TxIngestRequest":
-        src = (self.src_pprt or self.sender or "").strip()
-        dst = (self.dst_pprt or self.receiver or "").strip()
-        if not src or not dst:
+        src = (self.src_pprt or self.sender or self.payer or "").strip()
+        dst = (self.dst_pprt or self.receiver or self.payee or "").strip()
+        if not dst:
+            raise ValueError("Provide destination ('dst_pprt', 'receiver', or 'payee')")
+        if not src and not (self.payee and self.payee.strip()):
             raise ValueError("Provide both source ('src_pprt' or 'sender') and destination ('dst_pprt' or 'receiver')")
         return self
 
@@ -648,6 +652,9 @@ class TxIngestResponse(BaseModel):
     propagated_nodes: list[TaintedNodeUpdate]
     held: bool = False
     ring: Optional[dict[str, Any]] = None
+    cascade_tx_ids: list[str] = Field(default_factory=list)
+    dpip_freeze: Optional[dict[str, Any]] = None
+    home_bank_alert: Optional[dict[str, Any]] = None
 
 
 class DemoResetResponse(BaseModel):
@@ -864,6 +871,7 @@ DEMO_PERSONAS_SPEC: list[dict[str, Any]] = [
         "taint_score": 0.92,
         "trust_shield": 0.0,
         "hops_to_flagged": 1,
+        "mule_layer": 1,
         "inflow_15m": 45000.0,
         "outflow_15m": 43500.0,
         "tx_count": 18,
@@ -915,6 +923,7 @@ DEMO_PERSONAS_SPEC: list[dict[str, Any]] = [
         "taint_score": 0.78,
         "trust_shield": 0.0,
         "hops_to_flagged": 2,
+        "mule_layer": 1,
         "inflow_15m": 18000.0,
         "outflow_15m": 17200.0,
         "tx_count": 14,
@@ -925,6 +934,60 @@ DEMO_PERSONAS_SPEC: list[dict[str, Any]] = [
         "bank_id": "SBI",
         "branch_ifsc": "SBIN0004091",
         "expected_risk": "HIGH (Sleeper Z-Score + Shared Device + 60s cap)",
+    },
+    {
+        "name": "Layer 2 Aggregator Mule C",
+        "identifier": "mule.c@upi",
+        "taint_score": 0.69,
+        "trust_shield": 0.0,
+        "hops_to_flagged": 2,
+        "mule_layer": 2,
+        "inflow_15m": 22000.0,
+        "outflow_15m": 19500.0,
+        "tx_count": 11,
+        "tenure_days": 21.0,
+        "baseline_avg_amount": 1800.0,
+        "device_account_count": 3,
+        "mulehunter_flag": False,
+        "bank_id": "AXIS",
+        "branch_ifsc": "UTIB0000406",
+        "expected_risk": "MEDIUM (Layer 2 Mule Aggregator)",
+    },
+    {
+        "name": "Layer 2 Aggregator Mule D",
+        "identifier": "mule.d@upi",
+        "taint_score": 0.69,
+        "trust_shield": 0.0,
+        "hops_to_flagged": 2,
+        "mule_layer": 2,
+        "inflow_15m": 18000.0,
+        "outflow_15m": 16000.0,
+        "tx_count": 10,
+        "tenure_days": 19.0,
+        "baseline_avg_amount": 1500.0,
+        "device_account_count": 3,
+        "mulehunter_flag": False,
+        "bank_id": "YESBANK",
+        "branch_ifsc": "YESB0000108",
+        "expected_risk": "MEDIUM (Layer 2 Mule Aggregator)",
+    },
+    {
+        "name": "Layer 3 Kingpin Cash-Out E",
+        "identifier": "kingpin.e@upi",
+        "taint_score": 0.85,
+        "trust_shield": 0.0,
+        "hops_to_flagged": 3,
+        "mule_layer": 3,
+        "inflow_15m": 65000.0,
+        "outflow_15m": 64000.0,
+        "tx_count": 27,
+        "tenure_days": 45.0,
+        "baseline_avg_amount": 9000.0,
+        "device_account_count": 5,
+        "mulehunter_flag": True,
+        "bank_id": "ICICI",
+        "branch_ifsc": "ICIC0000412",
+        "expected_risk": "HIGH (Layer 3 Cash-Out Kingpin)",
     },
 ]
 
@@ -1000,6 +1063,8 @@ async def seed_demo_personas(
             "branch_ifsc": str(persona.get("branch_ifsc", "SBIN0001234")),
             "persona": persona["name"],
         }
+        if "mule_layer" in persona:
+            mapping["mule_layer"] = str(persona["mule_layer"])
         if persona["taint_score"] > 0.0:
             mapping["last_tainted_at"] = now_iso
 
@@ -1487,11 +1552,170 @@ async def oprf_evaluate(payload: OPRFEvaluateRequest) -> OPRFEvaluateResponse:
     )
 
 
+_CASCADE_ENTRY_IDENTIFIERS = ("mule.b@upi", "sleeper.mule@upi")
+
+
+async def _record_cascade_hop(
+    r: aioredis.Redis,
+    *,
+    src: str,
+    dst: str,
+    raw_src: str,
+    raw_dst: str,
+    amount: float,
+    tx_id: str,
+    hop: int,
+    event_ts: float,
+    max_hops: int,
+    metadata: dict[str, Any],
+    src_layer: Optional[int] = None,
+    dst_layer: Optional[int] = None,
+    source_taint: Optional[float] = None,
+    is_fraud: bool = False,
+    mulehunter_flag: Optional[bool] = None,
+    device_account_count: Optional[int] = None,
+    baseline_avg_amount: Optional[float] = None,
+    tenure_days: Optional[float] = None,
+    cascade_taint_override: Optional[float] = None,
+    repeat_payee: bool = False,
+    spending_free: bool = False,
+) -> tuple[float, float, list[TaintedNodeUpdate], Optional[dict[str, Any]]]:
+    """Persist one transaction hop in Redis, propagate taint, and publish a tx_ingested SSE frame."""
+    now_iso = datetime.fromtimestamp(event_ts, tz=timezone.utc).isoformat()
+    src_bank, src_ifsc = _resolve_home_bank(src, raw_identifier=raw_src)
+    dst_bank, dst_ifsc = _resolve_home_bank(dst, raw_identifier=raw_dst)
+
+    pipe = r.pipeline()
+    pipe.sadd(_out_edges_key(src), dst)
+    pipe.sadd(_in_edges_key(dst), src)
+    pipe.hincrby(_node_key(src), "tx_count", 1)
+    pipe.hincrbyfloat(_node_key(src), "total_sent", amount)
+    pipe.hincrbyfloat(_node_key(src), "outflow_15m", amount)
+    pipe.hset(_node_key(src), "last_seen", now_iso)
+    pipe.hsetnx(_node_key(src), "bank_id", src_bank)
+    pipe.hsetnx(_node_key(src), "branch_ifsc", src_ifsc)
+    if src_layer is not None:
+        pipe.hsetnx(_node_key(src), "mule_layer", str(src_layer))
+    pipe.hincrby(_node_key(dst), "tx_count", 1)
+    pipe.hincrbyfloat(_node_key(dst), "total_received", amount)
+    pipe.hincrbyfloat(_node_key(dst), "inflow_15m", amount)
+    pipe.hset(_node_key(dst), "last_seen", now_iso)
+    pipe.hsetnx(_node_key(dst), "bank_id", dst_bank)
+    pipe.hsetnx(_node_key(dst), "branch_ifsc", dst_ifsc)
+    if dst_layer is not None:
+        pipe.hset(_node_key(dst), "mule_layer", str(dst_layer))
+    dst_extra_fields: dict[str, str] = {}
+    if mulehunter_flag is not None:
+        dst_extra_fields["mulehunter_flag"] = "1" if mulehunter_flag else "0"
+    if device_account_count is not None:
+        dst_extra_fields["device_account_count"] = str(device_account_count)
+    if baseline_avg_amount is not None:
+        dst_extra_fields["baseline_avg_amount"] = f"{baseline_avg_amount:.2f}"
+    if tenure_days is not None:
+        dst_extra_fields["tenure_days"] = f"{tenure_days:.1f}"
+    if dst_extra_fields:
+        pipe.hset(_node_key(dst), mapping=dst_extra_fields)
+    await pipe.execute()
+
+    sender_raw = await r.hget(_node_key(src), "taint")
+    sender_taint = float(sender_raw) if sender_raw is not None else 0.0
+    sender_hop_raw = await r.hget(_node_key(src), "hop_distance")
+    sender_hop = int(sender_hop_raw) if sender_hop_raw is not None and sender_hop_raw != "" else 0
+
+    seeds: list[tuple[str, float, int]] = []
+    if sender_taint >= TAINT_EPSILON:
+        seeds.append((dst, sender_taint * TAINT_DECAY, sender_hop + 1))
+
+    explicit_taint = 1.0 if (is_fraud and source_taint is None) else source_taint
+    if explicit_taint is not None and explicit_taint > 0.0:
+        seeds.append((dst, explicit_taint, 0))
+
+    propagated_nodes = await _propagate_taint_bfs(r, seeds, max_hops=max_hops)
+    if hop == 1:
+        ring = (
+            None
+            if spending_free
+            else await _track_relay(
+                r, src, dst, amount, event_ts, tx_id, is_fraud, repeat_payee=repeat_payee
+            )
+        )
+        # Money arriving at an account under a lien is its own, unless it is the traced money itself.
+        dst_hold = await r.hmget(_node_key(dst), ["hold", "hold_until", "lien_amount", "lien_free"])
+        if (
+            _hold_active({"hold": dst_hold[0], "hold_until": dst_hold[1]})
+            and dst_hold[2]
+            and not (ring and ring.get("holder") == dst and ring.get("status") in ("alerted", "held"))
+        ):
+            await r.hset(_node_key(dst), "lien_free", f"{float(dst_hold[3] or 0.0) + amount:.2f}")
+    else:
+        ring = None
+
+    src_data = await r.hgetall(_node_key(src))
+    dst_data = await r.hgetall(_node_key(dst))
+    receiver_taint = float(dst_data.get("taint") or dst_data.get("taint_score") or 0.0)
+    receiver_trust_shield = float(dst_data.get("trust_shield", 0.0))
+
+    if receiver_trust_shield >= 0.8 or receiver_taint < 0.40:
+        risk_tier = "LOW"
+    elif receiver_taint >= 0.75:
+        risk_tier = "HIGH"
+    else:
+        risk_tier = "MEDIUM"
+
+    sender_label = _short_node_label(src, src_data)
+    receiver_label = _short_node_label(dst, dst_data)
+    edge_taint = cascade_taint_override if cascade_taint_override is not None else receiver_taint
+    taint_rounded = round(edge_taint, 6)
+
+    tx_record = {
+        "tx_id": tx_id,
+        "sender": src,
+        "receiver": dst,
+        "src_pprt": src,
+        "dst_pprt": dst,
+        "sender_label": sender_label,
+        "receiver_label": receiver_label,
+        "amount": str(amount),
+        "hop": str(hop),
+        "risk_tier": risk_tier,
+        "taint_score": f"{taint_rounded:.6f}",
+        "is_fraud": "1" if is_fraud else "0",
+        "timestamp": now_iso,
+        "metadata": json.dumps(metadata),
+    }
+    await r.hset(_tx_key(tx_id), mapping=tx_record)
+
+    await broadcaster.publish(
+        "tx_ingested",
+        {
+            "tx_id": tx_id,
+            "src_pprt": src,
+            "dst_pprt": dst,
+            "sender": src,
+            "receiver": dst,
+            "sender_label": sender_label,
+            "receiver_label": receiver_label,
+            "amount": amount,
+            "hop": hop,
+            "risk_tier": risk_tier,
+            "taint_score": taint_rounded,
+            "timestamp": now_iso,
+            "is_fraud": is_fraud,
+            "sender_taint": round(sender_taint, 6),
+            "receiver_taint": round(receiver_taint, 6),
+            "propagated_nodes": [u.model_dump() for u in propagated_nodes],
+            "live_ring": (ring or {}).get("ring_id") if ring and ring.get("status") != "forming" else None,
+        },
+        redis_client=r,
+    )
+    return sender_taint, receiver_taint, propagated_nodes, ring
+
+
 @app.post("/v1/tx/ingest", response_model=TxIngestResponse)
 async def tx_ingest(payload: TxIngestRequest) -> TxIngestResponse:
     r = _require_redis()
-    raw_src = (payload.src_pprt or payload.sender or "").strip()
-    raw_dst = (payload.dst_pprt or payload.receiver or "").strip()
+    raw_src = (payload.src_pprt or payload.sender or payload.payer or "arjun.nair@okicici").strip()
+    raw_dst = (payload.dst_pprt or payload.receiver or payload.payee or "").strip()
     _, src = _resolve_target_pprt(raw_src)
     _, dst = _resolve_target_pprt(raw_dst)
     tx_id = payload.tx_id or f"tx_{uuid.uuid4().hex[:12]}"
@@ -1507,6 +1731,10 @@ async def tx_ingest(payload: TxIngestRequest) -> TxIngestResponse:
 
     # Paid this payee before? Then it's a known relationship (rent, family), not a relay hop.
     repeat_payee = bool(await r.sismember(_out_edges_key(src), dst))
+
+    entry_mule_pprts = {_derive_oprf_token(ident) for ident in _CASCADE_ENTRY_IDENTIFIERS}
+    dst_node_meta = await r.hgetall(_node_key(dst))
+    is_layer1_entry_mule = dst in entry_mule_pprts or dst_node_meta.get("mule_layer") == "1"
 
     # A held account (live mule ring) cannot move the held money on: the payment is stopped.
     # Under a lien only the traced amount is locked; money received after the hold stays usable.
@@ -1556,119 +1784,164 @@ async def tx_ingest(payload: TxIngestRequest) -> TxIngestResponse:
             propagated_nodes=[], held=True, ring=ring,
         )
 
-    pipe = r.pipeline()
-    pipe.sadd(_out_edges_key(src), dst)
-    pipe.sadd(_in_edges_key(dst), src)
-    pipe.hincrby(_node_key(src), "tx_count", 1)
-    pipe.hincrbyfloat(_node_key(src), "total_sent", payload.amount)
-    pipe.hincrbyfloat(_node_key(src), "outflow_15m", payload.amount)
-    pipe.hset(_node_key(src), "last_seen", now_iso)
-    pipe.hsetnx(_node_key(src), "bank_id", src_bank)
-    pipe.hsetnx(_node_key(src), "branch_ifsc", src_ifsc)
-    pipe.hincrby(_node_key(dst), "tx_count", 1)
-    pipe.hincrbyfloat(_node_key(dst), "total_received", payload.amount)
-    pipe.hincrbyfloat(_node_key(dst), "inflow_15m", payload.amount)
-    pipe.hset(_node_key(dst), "last_seen", now_iso)
-    pipe.hsetnx(_node_key(dst), "bank_id", dst_bank)
-    pipe.hsetnx(_node_key(dst), "branch_ifsc", dst_ifsc)
-    dst_extra_fields: dict[str, str] = {}
-    if payload.mulehunter_flag is not None:
-        dst_extra_fields["mulehunter_flag"] = "1" if payload.mulehunter_flag else "0"
-    if payload.device_account_count is not None:
-        dst_extra_fields["device_account_count"] = str(payload.device_account_count)
-    if payload.baseline_avg_amount is not None:
-        dst_extra_fields["baseline_avg_amount"] = f"{payload.baseline_avg_amount:.2f}"
-    if payload.tenure_days is not None:
-        dst_extra_fields["tenure_days"] = f"{payload.tenure_days:.1f}"
-    if dst_extra_fields:
-        pipe.hset(_node_key(dst), mapping=dst_extra_fields)
-    await pipe.execute()
-
-    sender_raw = await r.hget(_node_key(src), "taint")
-    sender_taint = float(sender_raw) if sender_raw is not None else 0.0
-    sender_hop_raw = await r.hget(_node_key(src), "hop_distance")
-    sender_hop = int(sender_hop_raw) if sender_hop_raw is not None and sender_hop_raw != "" else 0
-
-    seeds: list[tuple[str, float, int]] = []
-    if sender_taint >= TAINT_EPSILON:
-        seeds.append((dst, sender_taint * TAINT_DECAY, sender_hop + 1))
-
-    explicit_taint = payload.source_taint
-    if payload.is_fraud and explicit_taint is None:
-        explicit_taint = 1.0
-    if explicit_taint is not None and explicit_taint > 0.0:
-        seeds.append((dst, explicit_taint, 0))
-
-    propagated_nodes = await _propagate_taint_bfs(r, seeds, max_hops=payload.max_hops)
-    # Spending money that arrived after the hold is the account's own: not part of the chain.
-    ring = None if spending_free else await _track_relay(
-        r, src, dst, payload.amount, event_ts, tx_id, payload.is_fraud, repeat_payee=repeat_payee)
-    # Money arriving at an account under a lien is its own, unless it is the traced money itself.
-    dst_hold = await r.hmget(_node_key(dst), ["hold", "hold_until", "lien_amount", "lien_free"])
-    if (_hold_active({"hold": dst_hold[0], "hold_until": dst_hold[1]}) and dst_hold[2]
-            and not (ring and ring.get("holder") == dst and ring.get("status") in ("alerted", "held"))):
-        await r.hset(_node_key(dst), "lien_free", f"{float(dst_hold[3] or 0.0) + payload.amount:.2f}")
-
-    src_data = await r.hgetall(_node_key(src))
-    dst_data = await r.hgetall(_node_key(dst))
-    receiver_taint = float(dst_data.get("taint") or dst_data.get("taint_score") or 0.0)
-    receiver_trust_shield = float(dst_data.get("trust_shield", 0.0))
-
-    if receiver_trust_shield >= 0.8 or receiver_taint < 0.40:
-        risk_tier = "LOW"
-    elif receiver_taint >= 0.75:
-        risk_tier = "HIGH"
-    else:
-        risk_tier = "MEDIUM"
-
-    def _short_label(node_id: str, node_hash: dict[str, str]) -> str:
-        if node_hash.get("persona"):
-            return node_hash["persona"]
-        return f"pprt_{node_id[:8]}...{node_id[-4:]}" if len(node_id) > 16 else node_id
-
-    sender_label = _short_label(src, src_data)
-    receiver_label = _short_label(dst, dst_data)
-    taint_rounded = round(receiver_taint, 6)
-
-    tx_record = {
-        "tx_id": tx_id,
-        "sender": src,
-        "receiver": dst,
-        "src_pprt": src,
-        "dst_pprt": dst,
-        "sender_label": sender_label,
-        "receiver_label": receiver_label,
-        "amount": str(payload.amount),
-        "risk_tier": risk_tier,
-        "taint_score": f"{taint_rounded:.6f}",
-        "is_fraud": "1" if payload.is_fraud else "0",
-        "timestamp": now_iso,
-        "metadata": json.dumps(payload.metadata),
-    }
-    await r.hset(_tx_key(tx_id), mapping=tx_record)
-
-    await broadcaster.publish(
-        "tx_ingested",
-        {
-            "tx_id": tx_id,
-            "src_pprt": src,
-            "dst_pprt": dst,
-            "sender": src,
-            "receiver": dst,
-            "sender_label": sender_label,
-            "receiver_label": receiver_label,
-            "amount": payload.amount,
-            "risk_tier": risk_tier,
-            "taint_score": taint_rounded,
-            "timestamp": now_iso,
-            "is_fraud": payload.is_fraud,
-            "sender_taint": round(sender_taint, 6),
-            "receiver_taint": taint_rounded,
-            "propagated_nodes": [u.model_dump() for u in propagated_nodes],
-            "live_ring": (ring or {}).get("ring_id") if ring and ring.get("status") != "forming" else None,
-        },
-        redis_client=r,
+    sender_taint, receiver_taint, propagated_nodes, ring = await _record_cascade_hop(
+        r,
+        src=src,
+        dst=dst,
+        raw_src=raw_src,
+        raw_dst=raw_dst,
+        amount=payload.amount,
+        tx_id=tx_id,
+        hop=1,
+        event_ts=event_ts,
+        max_hops=payload.max_hops,
+        metadata=payload.metadata,
+        src_layer=0 if is_layer1_entry_mule else None,
+        dst_layer=1 if is_layer1_entry_mule else None,
+        source_taint=payload.source_taint,
+        is_fraud=payload.is_fraud,
+        mulehunter_flag=payload.mulehunter_flag,
+        device_account_count=payload.device_account_count,
+        baseline_avg_amount=payload.baseline_avg_amount,
+        tenure_days=payload.tenure_days,
+        repeat_payee=repeat_payee,
+        spending_free=spending_free,
     )
+
+    cascade_tx_ids: list[str] = [tx_id]
+    dpip_freeze_info: Optional[dict[str, Any]] = None
+    home_bank_alert_info: Optional[dict[str, Any]] = None
+
+    if is_layer1_entry_mule and payload.amount > 0:
+        mule_c_pprt = _derive_oprf_token("mule.c@upi")
+        mule_d_pprt = _derive_oprf_token("mule.d@upi")
+        kingpin_e_pprt = _derive_oprf_token("kingpin.e@upi")
+
+        hop2_c_amt = round(payload.amount * 0.60, 2)
+        hop2_d_amt = round(payload.amount - hop2_c_amt, 2)
+        hop2_taint = round(max(receiver_taint, 0.75) * TAINT_DECAY, 6)
+
+        _, c_taint, c_updates, _ = await _record_cascade_hop(
+            r,
+            src=dst,
+            dst=mule_c_pprt,
+            raw_src=raw_dst,
+            raw_dst="mule.c@upi",
+            amount=hop2_c_amt,
+            tx_id=f"{tx_id}-H2C",
+            hop=2,
+            event_ts=event_ts + 1.0,
+            max_hops=payload.max_hops,
+            metadata={"cascade_parent": tx_id, "split_pct": 0.60},
+            src_layer=1,
+            dst_layer=2,
+            cascade_taint_override=hop2_taint,
+        )
+        _, d_taint, d_updates, _ = await _record_cascade_hop(
+            r,
+            src=dst,
+            dst=mule_d_pprt,
+            raw_src=raw_dst,
+            raw_dst="mule.d@upi",
+            amount=hop2_d_amt,
+            tx_id=f"{tx_id}-H2D",
+            hop=2,
+            event_ts=event_ts + 1.2,
+            max_hops=payload.max_hops,
+            metadata={"cascade_parent": tx_id, "split_pct": 0.40},
+            src_layer=1,
+            dst_layer=2,
+            cascade_taint_override=hop2_taint,
+        )
+        cascade_tx_ids.extend([f"{tx_id}-H2C", f"{tx_id}-H2D"])
+        propagated_nodes.extend(c_updates)
+        propagated_nodes.extend(d_updates)
+
+        hop3_c_amt = round(hop2_c_amt * 0.85, 2)
+        hop3_d_amt = round(hop2_d_amt * 0.85, 2)
+        hop3_taint = round(max(c_taint, d_taint, hop2_taint) * TAINT_DECAY, 6)
+
+        _, _, e1_updates, _ = await _record_cascade_hop(
+            r,
+            src=mule_c_pprt,
+            dst=kingpin_e_pprt,
+            raw_src="mule.c@upi",
+            raw_dst="kingpin.e@upi",
+            amount=hop3_c_amt,
+            tx_id=f"{tx_id}-H3C",
+            hop=3,
+            event_ts=event_ts + 2.0,
+            max_hops=payload.max_hops,
+            metadata={"cascade_parent": tx_id, "commission_retained_pct": 0.15},
+            src_layer=2,
+            dst_layer=3,
+            cascade_taint_override=hop3_taint,
+        )
+        _, _, e2_updates, _ = await _record_cascade_hop(
+            r,
+            src=mule_d_pprt,
+            dst=kingpin_e_pprt,
+            raw_src="mule.d@upi",
+            raw_dst="kingpin.e@upi",
+            amount=hop3_d_amt,
+            tx_id=f"{tx_id}-H3D",
+            hop=3,
+            event_ts=event_ts + 2.2,
+            max_hops=payload.max_hops,
+            metadata={"cascade_parent": tx_id, "commission_retained_pct": 0.15},
+            src_layer=2,
+            dst_layer=3,
+            cascade_taint_override=hop3_taint,
+        )
+        cascade_tx_ids.extend([f"{tx_id}-H3C", f"{tx_id}-H3D"])
+        propagated_nodes.extend(e1_updates)
+        propagated_nodes.extend(e2_updates)
+
+        kingpin_bank, kingpin_ifsc = _resolve_home_bank(kingpin_e_pprt, raw_identifier="kingpin.e@upi")
+        l1_policy = await _get_bank_policy(r, dst_bank)
+        l3_policy = await _get_bank_policy(r, kingpin_bank)
+        l1_freeze = await _freeze_debits(r, dst, l1_policy["freeze_minutes"], "3_hop_mule_cascade")
+        l3_freeze = await _freeze_debits(r, kingpin_e_pprt, l3_policy["freeze_minutes"], "3_hop_mule_cascade_kingpin")
+
+        alert_id = f"DPIP-{uuid.uuid4().hex[:10].upper()}"
+        alert_ts = datetime.now(timezone.utc).isoformat()
+        home_bank_alert_info = {
+            "alert_id": alert_id,
+            "entry_pprt": dst,
+            "entry_bank_id": dst_bank,
+            "entry_masked_ifsc": _mask_ifsc(dst_ifsc),
+            "kingpin_pprt": kingpin_e_pprt,
+            "kingpin_bank_id": kingpin_bank,
+            "kingpin_masked_ifsc": _mask_ifsc(kingpin_ifsc),
+            "amount_inr": payload.amount,
+            "timestamp_utc": alert_ts,
+        }
+        dpip_freeze_info = {
+            "entry_mule_freeze": l1_freeze,
+            "kingpin_freeze": l3_freeze,
+        }
+        await r.hset(
+            _node_key(kingpin_e_pprt),
+            mapping={
+                "dpip_freeze_notified": "1",
+                "last_dpip_alert_id": alert_id,
+                "last_dpip_notify_at": alert_ts,
+            },
+        )
+        await r.rpush("vajra:dpip:alerts", json.dumps(home_bank_alert_info))
+        await broadcaster.publish(
+            "DPIP_BANK_NOTIFIED",
+            {
+                "alert_id": alert_id,
+                "pprt": kingpin_e_pprt,
+                "bank_id": kingpin_bank,
+                "masked_branch_ifsc": _mask_ifsc(kingpin_ifsc),
+                "reason": f"3-hop mule cascade detected (INR {payload.amount:,.2f} -> L2 {hop2_c_amt:,.0f}/{hop2_d_amt:,.0f} -> L3 {hop3_c_amt + hop3_d_amt:,.0f})",
+                "dpdp_purpose": "Cross-bank APP fraud freeze alert (DPDP Act 2023 Sec. 7)",
+                "timestamp_utc": alert_ts,
+            },
+            redis_client=r,
+        )
 
     return TxIngestResponse(
         status="accepted",
@@ -1679,9 +1952,12 @@ async def tx_ingest(payload: TxIngestRequest) -> TxIngestResponse:
         receiver=dst,
         amount=payload.amount,
         sender_taint=round(sender_taint, 6),
-        receiver_taint=taint_rounded,
+        receiver_taint=round(receiver_taint, 6),
         propagated_nodes=propagated_nodes,
         ring=ring,
+        cascade_tx_ids=cascade_tx_ids,
+        dpip_freeze=dpip_freeze_info,
+        home_bank_alert=home_bank_alert_info,
     )
 
 
@@ -2783,6 +3059,8 @@ async def get_graph_snapshot(
                 branch_ifsc=data.get("branch_ifsc"),
             )
             short_pprt = f"pprt_{node_id[:8]}...{node_id[-4:]}" if len(node_id) > 16 else node_id
+            node_layer_raw = data.get("mule_layer") or data.get("layer")
+            node_layer = int(node_layer_raw) if node_layer_raw is not None and node_layer_raw != "" else None
             nodes.append(
                 {
                     "id": node_id,
@@ -2798,6 +3076,9 @@ async def get_graph_snapshot(
                     "passthrough_ratio_15m": passthrough_ratio,
                     "inflow_15m": round(inflow_15m, 2),
                     "outflow_15m": round(outflow_15m, 2),
+                    "total_inflow": round(total_received, 2),
+                    "total_outflow": round(total_sent, 2),
+                    "layer": node_layer,
                     "tx_count": int(data.get("tx_count", 0)),
                     "last_seen": data.get("last_seen"),
                     "model_tier": model_tier,
@@ -2839,6 +3120,7 @@ async def get_graph_snapshot(
                     "sender_label": data.get("sender_label") or (src_node["label"] if src_node else src_short),
                     "receiver_label": data.get("receiver_label") or (dst_node["label"] if dst_node else dst_short),
                     "amount": float(data.get("amount", 0.0)),
+                    "hop": int(data["hop"]) if data.get("hop") is not None and str(data.get("hop")).isdigit() else None,
                     "risk_tier": data.get("risk_tier") or (dst_node["risk_tier"] if dst_node else "LOW"),
                     "taint_score": float(data.get("taint_score", dst_node["taint_score"] if dst_node else 0.0)),
                     "is_fraud": data.get("is_fraud") == "1",
@@ -2873,6 +3155,7 @@ async def get_graph_snapshot(
                             "sender_label": src_node["label"] if src_node else src_short,
                             "receiver_label": dst_node["label"] if dst_node else dst_short,
                             "amount": 0.0,
+                            "hop": None,
                             "risk_tier": dst_node["risk_tier"] if dst_node else "LOW",
                             "taint_score": dst_node["taint_score"] if dst_node else 0.0,
                             "is_fraud": False,
@@ -2925,7 +3208,8 @@ def _mule_view(nodes: list[dict[str, Any]], edges: list[dict[str, Any]], hops: i
             continue
         degree = len(neighbours.get(node_id, ()))
         hidden = sum(1 for nb in neighbours.get(node_id, ()) if nb not in layer)
-        shown_nodes.append({**n, "layer": lay, "is_hub": degree >= HUB_MIN_DEGREE and lay > 0,
+        effective_layer = n.get("layer") if n.get("layer") is not None else lay
+        shown_nodes.append({**n, "layer": effective_layer, "is_hub": degree >= HUB_MIN_DEGREE and lay > 0,
                             "hidden_neighbours": hidden})
     shown_edges = [e for e in edges if e["source"] in layer and e["target"] in layer]
     return {

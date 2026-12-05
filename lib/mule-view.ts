@@ -29,7 +29,7 @@ export function isMuleSeed(n: GraphNode): boolean {
 export function computeMuleView(
   nodes: GraphNode[],
   links: GraphLink[],
-  hops = 2
+  hops = 3
 ): { nodes: GraphNode[]; links: GraphLink[]; summary: MuleViewSummary } {
   const neighbours = new Map<string, Set<string>>();
   const add = (a: string, b: string) => {
