@@ -81,7 +81,7 @@ share of mules caught, precision, and accounts frozen per 10,000. The same table
 | `c_` | Customer and identity | KYC fields; records sharing PAN/Aadhaar/mobile/address; same person with a flagged account |
 | `p_` | Prior labels | alerts, liens, complaints, negative registry dated **before** the window |
 | `g_` | Graph | payers and payees shared with known mules, weighted by 1/degree so big merchants don't dominate |
-| `l_` | Mule layers | money flowing out of known mules and of UPI IDs victims reported, followed up to 3 hops across banks (network → payee_registry → S5 vpa_directory, plus S5 payments_extract). Merchants and payees with 25+ payers are hubs: kept, never expanded through. Inflow features are NULL when the account's UPI ID is unknown |
+| `l_` | Mule layers | money flowing out of known mules and of UPI IDs victims reported, followed layer by layer across banks until the chain ends (network → payee_registry → S5 vpa_directory, plus S5 payments_extract). Merchants and payees with 25+ payers are hubs: kept, never expanded through. Inflow features are NULL when the account's UPI ID is unknown |
 | `d_` | Device and session (D3) | customers per device, recent bindings, mobile changes, call/screen-share share in sessions |
 
 **Leakage guards.**

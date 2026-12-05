@@ -49,7 +49,7 @@ GROUPS = {
 NETWORK_EPOCH = date(2024, 4, 1)
 # A payee with this many payers in the window (or a merchant) is a hub: kept, never expanded through.
 HUB_MIN_PAYERS = 25
-LAYER_MAX_HOPS = 3
+LAYER_MAX_HOPS = 50  # safety cap only: layers are followed until no new account is reached
 
 
 def _network_month(d: date) -> int:
@@ -403,7 +403,8 @@ class FeatureBuilder:
           -> S5 vpa_directory (UPI ID -> account), plus S5 payments_extract account-to-account rows.
         Seeds are accounts flagged before the window (known mules) and accounts whose UPI ID victims
         named in scam reports filed before the window ends. Layer 1 = accounts paid by a seed in the
-        window, layer 2 = paid by layer 1, layer 3 = paid by layer 2. Money that reaches a merchant or
+        window, layer 2 = paid by layer 1, and so on until no new account is reached (the end of the
+        chain; LAYER_MAX_HOPS is only a safety cap). Money that reaches a merchant or
         a busy hub (>= HUB_MIN_PAYERS payers in the window) stops there: one supermarket must not pull in
         everyone who shops at it. The same hub rule as the app's live ring view.
 
@@ -477,6 +478,8 @@ class FeatureBuilder:
         # Layers downstream of the seeds, not expanded through hubs.
         con.execute("""CREATE OR REPLACE TEMP TABLE l_layer AS
             SELECT account_id, 0 AS layer FROM l_seed""")
+        # Follow the money layer by layer until the chain ends (no new account is reached).
+        deepest = 0
         for k in range(1, LAYER_MAX_HOPS + 1):
             con.execute(f"""
                 INSERT INTO l_layer
@@ -485,6 +488,9 @@ class FeatureBuilder:
                 LEFT JOIN l_acct_hub h ON h.account_id = ae.dst
                 WHERE ae.dst NOT IN (SELECT account_id FROM l_layer) AND NOT coalesce(h.hub, false)
             """)
+            if con.execute(f"SELECT count(*) FROM l_layer WHERE layer = {k}").fetchone()[0] == 0:
+                break
+            deepest = k
 
         con.execute(f"""
             CREATE OR REPLACE TEMP TABLE f_graph_layers AS
@@ -544,7 +550,7 @@ class FeatureBuilder:
             (SELECT count(*) FILTER (WHERE layer > 0) FROM l_layer) AS layered,
             (SELECT avg(l_has_upi_id) FROM f_graph_layers) AS upi_coverage FROM l_edge""").fetchone()
         self.log(f"[{w.key}]   layers: {stats[0]:,} payer->UPI edges, {stats[1]:,} account->account edges, "
-                 f"{stats[2]:,} seeds ({stats[3]:,} reported by victims), {stats[4]:,} accounts in layers 1-{LAYER_MAX_HOPS}, "
+                 f"{stats[2]:,} seeds ({stats[3]:,} reported by victims), {stats[4]:,} accounts in layers 1-{deepest} (chain end), "
                  f"UPI ID known for {100 * (stats[5] or 0):.1f}% of accounts")
 
     def _device(self, w: Window) -> None:
