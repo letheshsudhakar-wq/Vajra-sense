@@ -199,7 +199,9 @@ export const INITIAL_GRAPH_LINKS: GraphLink[] = [
 ];
 
 const DEMO_LAYERS = new Map([["U", 0], ["A", 1], ["B", 2], ["C", 3], ["M1", 1]]);
-const LAYER_NAMES = ["Payer", "Entry mule", "Aggregator / layering", "Cashout mule"];
+const LAYER_NAMES = ["payer", "entry", "split", "cash-out"];
+const COLUMN_X = [-285, -95, 95, 285];
+const ROW_GAP_Y = 128;
 const RISK_COLORS: Record<RiskTier, string> = {
   LOW: "#34D399",
   MEDIUM: "#D4A853",
@@ -208,17 +210,8 @@ const RISK_COLORS: Record<RiskTier, string> = {
 };
 const NODE_RADIUS = 17;
 const LABEL_WIDTH = 110;
-const ACCOUNT_SPACING_X = LABEL_WIDTH + 10;
-const ACCOUNT_SPACING_Y = 77;
 const GRAPH_HEIGHT = 380;
-const BRANCH_LENGTH = 132;
 const MIN_ZOOM = 0.06;
-
-interface GraphPosition {
-  x: number;
-  y: number;
-  layer?: number;
-}
 
 function accountAngle(id: string) {
   let hash = 2166136261;
@@ -227,115 +220,6 @@ function accountAngle(id: string) {
   }
   hash = Math.imul(hash ^ (hash >>> 16), 0x85ebca6b);
   return ((hash ^ (hash >>> 13)) >>> 0) / 4294967296 * 2 * Math.PI;
-}
-
-function placeAccount(
-  id: string,
-  layer: number | undefined,
-  neighbours: GraphPosition[],
-  occupied: Map<string, GraphPosition>,
-  overlapsAccount: (x: number, y: number) => boolean,
-): GraphPosition {
-  if (occupied.size === 0) return { x: 0, y: 0, layer };
-
-  const anchors = neighbours.length ? neighbours : [...occupied.values()];
-  const center = anchors.reduce(
-    (sum, point) => ({ x: sum.x + point.x / anchors.length, y: sum.y + point.y / anchors.length }),
-    { x: 0, y: 0 },
-  );
-  const direction = neighbours.reduce((sum, point) => sum + Math.sign((layer ?? 0) - (point.layer ?? 0)), 0);
-  const angle = accountAngle(id);
-  // Layer order nudges branches left or right. Each account gets its own angle.
-  const preferredAngle = direction === 0
-    ? angle
-    : (direction < 0 ? Math.PI : 0) + (Math.sin(angle) < 0 ? -1 : 1) * (0.35 + 0.50 * Math.abs(Math.cos(angle)));
-  const preferredX = center.x + Math.cos(preferredAngle) * BRANCH_LENGTH;
-  const preferredY = center.y + Math.sin(preferredAngle) * BRANCH_LENGTH;
-
-  // Reserve room for the circle and both label lines before drawing anything.
-  for (let radius = BRANCH_LENGTH; ; radius += 38) {
-    let best: GraphPosition | undefined;
-    let bestScore = Infinity;
-    const samples = Math.ceil(2 * Math.PI * radius / 42);
-    for (let step = 0; step < samples; step++) {
-      const bearing = preferredAngle + 2 * Math.PI * step / samples;
-      const x = center.x + Math.cos(bearing) * radius;
-      const y = center.y + Math.sin(bearing) * radius;
-      const score = (x - preferredX) ** 2 + (y - preferredY) ** 2;
-      if (score < bestScore && !overlapsAccount(x, y)) {
-        best = { x, y, layer };
-        bestScore = score;
-      }
-    }
-    if (best) return best;
-  }
-}
-
-function placeNewAccounts(
-  positions: Map<string, GraphPosition>,
-  nodes: GraphNode[],
-  links: GraphLink[],
-  layers: Map<string, number | undefined>,
-) {
-  const cells = new Map<string, GraphPosition[]>();
-  const cellKey = (x: number, y: number) => x + ":" + y;
-  const reserve = (point: GraphPosition) => {
-    const key = cellKey(Math.floor(point.x / ACCOUNT_SPACING_X), Math.floor(point.y / ACCOUNT_SPACING_Y));
-    const points = cells.get(key);
-    if (points) points.push(point);
-    else cells.set(key, [point]);
-  };
-  for (const point of positions.values()) reserve(point);
-  const overlapsAccount = (x: number, y: number) => {
-    const column = Math.floor(x / ACCOUNT_SPACING_X);
-    const row = Math.floor(y / ACCOUNT_SPACING_Y);
-    for (let c = column - 1; c <= column + 1; c++) {
-      for (let r = row - 1; r <= row + 1; r++) {
-        if (cells.get(cellKey(c, r))?.some((point) =>
-          Math.abs(x - point.x) < ACCOUNT_SPACING_X && Math.abs(y - point.y) < ACCOUNT_SPACING_Y
-        )) return true;
-      }
-    }
-    return false;
-  };
-
-  const neighbours = new Map(nodes.map(({ id }) => [id, new Set<string>()]));
-  for (const { source, target } of links) {
-    const outgoing = neighbours.get(source);
-    const incoming = neighbours.get(target);
-    if (source === target || !outgoing || !incoming) continue;
-    outgoing.add(target);
-    incoming.add(source);
-  }
-
-  const pending = new Set(nodes.filter(({ id }) => !positions.has(id)).map(({ id }) => id));
-  const compare = (a: string, b: string) =>
-    (layers.get(a) ?? Infinity) - (layers.get(b) ?? Infinity)
-    || (neighbours.get(b)?.size ?? 0) - (neighbours.get(a)?.size ?? 0)
-    || a.localeCompare(b, "en");
-  const roots = [...pending].sort(compare);
-  const anchored = roots.filter((id) => [...neighbours.get(id)!].some((other) => positions.has(other)));
-
-  // Grow from existing accounts first, then seed any disconnected components.
-  for (const root of [...anchored, ...roots]) {
-    if (!pending.has(root)) continue;
-    const queue = [root];
-    pending.delete(root);
-    for (let index = 0; index < queue.length; index++) {
-      const id = queue[index];
-      const adjacent = [...neighbours.get(id)!].sort(compare);
-      const anchors = adjacent.flatMap((other) => {
-        const point = positions.get(other);
-        return point ? [point] : [];
-      });
-      const point = placeAccount(id, layers.get(id), anchors, positions, overlapsAccount);
-      positions.set(id, point);
-      reserve(point);
-      for (const other of adjacent) {
-        if (pending.delete(other)) queue.push(other);
-      }
-    }
-  }
 }
 
 function drawShortLabel(ctx: CanvasRenderingContext2D, text: string, x: number, y: number) {
@@ -368,14 +252,15 @@ type DrawnEdge = Omit<GraphLink, "source" | "target"> & {
 
 const inrAmount = new Intl.NumberFormat("en-IN", { maximumFractionDigits: 2 });
 
-function edgeAmountText({ amount, transactionCount, status }: GraphLink | DrawnEdge) {
+function edgeAmountText({ amount, hop, transactionCount, status }: GraphLink | DrawnEdge) {
   // Snapshot relationships without a recorded payment use a zero placeholder.
   if (!Number.isFinite(amount) || amount <= 0) return "Amount unavailable";
   const count = typeof transactionCount === "number" && Number.isInteger(transactionCount) && transactionCount > 1
     ? ` · ${transactionCount} txns`
     : "";
+  const hopPrefix = typeof hop === "number" && Number.isFinite(hop) ? `H${hop} · ` : "";
   const state = status && status !== "COMPLETED" ? `${status[0] + status.slice(1).toLowerCase()} ` : "";
-  return `${state}₹${inrAmount.format(amount)}${count}`;
+  return `${state}${hopPrefix}₹${inrAmount.format(amount)}${count}`;
 }
 
 function drawEdgeAmounts(
@@ -669,47 +554,71 @@ export function MuleNetwork({
   const [eddReport, setEddReport] = useState<EddReportResponse | null>(null);
   const [eddFromFallback, setEddFromFallback] = useState(false);
   const [eddError, setEddError] = useState<string | null>(null);
+  const [copiedTokenId, setCopiedTokenId] = useState<string | null>(null);
+
+  const visibleNodesInput = useMemo(() => {
+    if (links.length === 0) return nodes;
+    const activeIds = new Set<string>();
+    for (const l of links) {
+      activeIds.add(l.source);
+      activeIds.add(l.target);
+    }
+    const connected = nodes.filter((n) => activeIds.has(n.id));
+    return connected.length > 0 ? connected : nodes;
+  }, [nodes, links]);
 
   const selectedNode = useMemo<GraphNode | null>(() => {
-    if (nodes.length === 0) return null;
+    if (visibleNodesInput.length === 0) return null;
     if (selectedNodeId) {
-      const match = nodes.find((n) => n.id === selectedNodeId);
+      const match = visibleNodesInput.find((n) => n.id === selectedNodeId);
       if (match) return match;
     }
-    return nodes[nodes.length - 1] ?? nodes[0] ?? null;
-  }, [nodes, selectedNodeId]);
+    return (
+      visibleNodesInput.find((n) => n.held || n.riskTier === "HIGH") ??
+      visibleNodesInput[visibleNodesInput.length - 1] ??
+      visibleNodesInput[0] ??
+      null
+    );
+  }, [visibleNodesInput, selectedNodeId]);
 
-  const isDemoTopology = nodes.length > 0 && nodes.every((node) => DEMO_LAYERS.has(node.id));
-  const positionsByMode = useRef<Record<GraphViewMode, Map<string, GraphPosition>>>({
-    mule: new Map(),
-    all: new Map(),
-  });
+  const isDemoTopology =
+    visibleNodesInput.length > 0 && visibleNodesInput.every((node) => DEMO_LAYERS.has(node.id));
 
   const graphData = useMemo(() => {
-    const positions = positionsByMode.current[viewMode];
-    const newNodes = nodes.filter((node) => !positions.has(node.id));
-    if (newNodes.length > 0) {
-      const flowColumns = viewMode === "mule" ? computeFlowColumns(nodes, links) : null;
-      // The filtered view may normalize layers for its own summary.
-      const sourceLayers = new Map(allNodes?.map(({ id, layer }) => [id, layer]));
-      const layers = new Map(newNodes.map((node) => {
-        const layer = sourceLayers.get(node.id) ?? node.layer;
-        const displayLayer = flowColumns
-          ? (isDemoTopology ? DEMO_LAYERS.get(node.id) : undefined)
-            ?? (typeof layer === "number" && Number.isFinite(layer)
-              ? Math.max(0, Math.round(layer))
-              : resolveCascadeLayer(node, links) ?? flowColumns.get(node.id) ?? 0)
-          : undefined;
-        return [node.id, displayLayer] as const;
-      }));
-      placeNewAccounts(positions, nodes, links, layers);
+    const flowColumns = computeFlowColumns(visibleNodesInput, links);
+    const sourceLayers = new Map(allNodes?.map(({ id, layer }) => [id, layer]));
+    const layerBuckets = new Map<number, GraphNode[]>();
+    const layerByNode = new Map<string, number>();
+
+    for (const node of visibleNodesInput) {
+      const rawLayer = sourceLayers.get(node.id) ?? node.layer;
+      const resolved = isDemoTopology
+        ? (DEMO_LAYERS.get(node.id) ?? 0)
+        : resolveCascadeLayer(node, links) ??
+          (typeof rawLayer === "number" && Number.isFinite(rawLayer)
+            ? Math.min(3, Math.max(0, Math.round(rawLayer)))
+            : Math.min(3, Math.max(0, flowColumns.get(node.id) ?? 0)));
+      layerByNode.set(node.id, resolved);
+      const bucket = layerBuckets.get(resolved) ?? [];
+      bucket.push(node);
+      layerBuckets.set(resolved, bucket);
     }
 
-    const positionedNodes = nodes.map((node) => {
-      const { x, y, layer } = positions.get(node.id)!;
-      return { ...node, x, y, fx: x, fy: y, displayLayer: layer };
+    for (const bucket of layerBuckets.values()) {
+      bucket.sort((a, b) => a.label.localeCompare(b.label, "en") || a.id.localeCompare(b.id, "en"));
+    }
+
+    const positionedNodes = visibleNodesInput.map((node) => {
+      const layer = layerByNode.get(node.id) ?? 0;
+      const bucket = layerBuckets.get(layer) ?? [node];
+      const idx = Math.max(0, bucket.findIndex((item) => item.id === node.id));
+      const count = bucket.length;
+      const x = COLUMN_X[Math.min(3, Math.max(0, layer))] ?? (layer - 1.5) * 190;
+      const y = count > 1 ? (idx - (count - 1) / 2) * ROW_GAP_Y : 0;
+      return { ...node, layer, x, y, fx: x, fy: y, displayLayer: layer };
     });
-    const nodeIds = new Set(nodes.map((node) => node.id));
+
+    const nodeIds = new Set(positionedNodes.map((node) => node.id));
     const pairCounts = new Map<string, number>();
     const visibleLinks = links
       .filter(({ source, target }) => nodeIds.has(source) && nodeIds.has(target))
@@ -721,14 +630,14 @@ export function MuleNetwork({
         const offset = Math.ceil(index / 2) * (index % 2 === 0 ? -1 : 1);
         const curvature = link.source === link.target
           ? 0.45 + index * 0.12
-          : (offset * 0.16 + 0.07 * Math.sign(Math.sin(accountAngle(pair)))) * (forward ? 1 : -1);
+          : (offset * 0.16 + 0.05 * Math.sign(Math.sin(accountAngle(pair)))) * (forward ? 1 : -1);
         return { ...link, curvature };
       });
     return { nodes: positionedNodes, links: visibleLinks };
-  }, [nodes, links, isDemoTopology, viewMode, allNodes]);
+  }, [visibleNodesInput, links, isDemoTopology, allNodes]);
 
   const selectedLayer = graphData.nodes.find((node) => node.id === selectedNode?.id)?.displayLayer;
-  const lastFittedGraph = useRef<ForceGraphRef>(null);
+  const lastFittedSigRef = useRef<string>("");
 
   const fitGraph = useCallback(() => {
     const graph = fgRef.current;
@@ -736,15 +645,35 @@ export function MuleNetwork({
     if (!bounds || !containerRef.current) return;
     const [left, right] = bounds.x;
     const [top, bottom] = bounds.y;
-    // The library bounds include circles. Include labels and the controls above them.
     const labelOverflow = LABEL_WIDTH - 2 * NODE_RADIUS;
-    graph.centerAt((left + right) / 2, (top + bottom + 18) / 2);
+    graph.centerAt((left + right) / 2, (top + bottom + 14) / 2);
     graph.zoom(Math.min(
-      2,
-      (containerRef.current.clientWidth - 32) / (right - left + labelOverflow),
-      (GRAPH_HEIGHT - 88) / (bottom - top + 38),
+      1.35,
+      (containerRef.current.clientWidth - 48) / Math.max(120, right - left + labelOverflow),
+      (GRAPH_HEIGHT - 96) / Math.max(120, bottom - top + 64),
     ));
   }, []);
+
+  useEffect(() => {
+    const fg = fgRef.current;
+    if (!fg || typeof fg.d3Force !== "function") return;
+    // Lock zero-fluctuation fixed coordinates: remove charge/link/center forces completely
+    fg.d3Force("charge", null);
+    fg.d3Force("link", null);
+    fg.d3Force("center", null);
+  }, [graphData]);
+
+  useEffect(() => {
+    if (graphData.nodes.length === 0) {
+      lastFittedSigRef.current = "";
+      return;
+    }
+    const structuralSig = `${viewMode}:${graphData.nodes.map((n) => n.id).sort().join(",")}:${links.length > 0 ? "1" : "0"}`;
+    if (lastFittedSigRef.current === structuralSig) return;
+    lastFittedSigRef.current = structuralSig;
+    const timer = setTimeout(() => fitGraph(), 80);
+    return () => clearTimeout(timer);
+  }, [graphData.nodes, links.length, viewMode, fitGraph]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -792,11 +721,7 @@ export function MuleNetwork({
   const incomingLinks = selectedNode
     ? links.filter((l) => l.target === selectedNode.id)
     : [];
-  const outgoingLinks = selectedNode
-    ? links.filter((l) => l.source === selectedNode.id)
-    : [];
   const incomingTotal = incomingLinks.reduce((sum, l) => sum + l.amount, 0);
-  const outgoingTotal = outgoingLinks.reduce((sum, l) => sum + l.amount, 0);
 
   return (
     <div className="grid grid-cols-1 xl:grid-cols-3 gap-4">
@@ -925,6 +850,8 @@ export function MuleNetwork({
               minZoom={MIN_ZOOM}
               maxZoom={3}
               cooldownTicks={0}
+              cooldownTime={0}
+              enableNodeDrag={false}
               nodeRelSize={NODE_RADIUS}
               nodeVal={1}
               linkColor={linkColor}
@@ -945,12 +872,6 @@ export function MuleNetwork({
                   : null,
                 <div className="text-[#94A3B8]">{[node.role, node.bankNode].filter(Boolean).join(" · ")}</div>,
               )}
-              onEngineStop={() => {
-                const graph = fgRef.current;
-                if (!graph || lastFittedGraph.current === graph) return;
-                lastFittedGraph.current = graph;
-                fitGraph();
-              }}
               nodeCanvasObject={(node, ctx, scale) => {
                 if (node.x === undefined || node.y === undefined) return;
                 const { x, y } = node;
@@ -974,6 +895,21 @@ export function MuleNetwork({
                   ctx.strokeStyle = node.id === selectedNode?.id ? "#60A5FA" : RISK_COLORS.MEDIUM;
                   if (node.held) ctx.setLineDash([3, 3]);
                   ctx.stroke();
+                  ctx.setLineDash([]);
+                }
+
+                if (node.held) {
+                  ctx.font = "700 8px system-ui, sans-serif";
+                  ctx.textAlign = "center";
+                  ctx.textBaseline = "bottom";
+                  const badgeW = ctx.measureText("ON HOLD").width + 10;
+                  ctx.fillStyle = "rgba(66, 32, 6, 0.92)";
+                  ctx.fillRect(x - badgeW / 2, y - NODE_RADIUS - 20, badgeW, 13);
+                  ctx.strokeStyle = "#FACC15";
+                  ctx.lineWidth = 0.8;
+                  ctx.strokeRect(x - badgeW / 2, y - NODE_RADIUS - 20, badgeW, 13);
+                  ctx.fillStyle = "#FACC15";
+                  ctx.fillText("ON HOLD", x, y - NODE_RADIUS - 9);
                 }
 
                 ctx.textAlign = "center";
@@ -989,25 +925,18 @@ export function MuleNetwork({
                   ctx.fill();
                 }
 
-                if (scale >= 0.6) {
+                if (scale >= 0.45) {
                   ctx.textBaseline = "top";
                   ctx.fillStyle = "#E2E8F0";
                   ctx.font = "600 12px system-ui, sans-serif";
                   drawShortLabel(ctx, node.label, x, y + NODE_RADIUS + 8);
                   ctx.font = "11px system-ui, sans-serif";
-                  ctx.fillStyle = "#94A3B8";
+                  ctx.fillStyle = node.held ? "#FACC15" : "#94A3B8";
                   const status = node.held ? "On hold" : node.riskTier;
                   const detail = node.hiddenNeighbours ? `${status} · +${node.hiddenNeighbours} hidden` : status;
                   drawShortLabel(ctx, detail, x, y + NODE_RADIUS + 23);
                 }
                 ctx.restore();
-              }}
-              onNodeDrag={(node) => {
-                const position = positionsByMode.current[viewMode].get(String(node.id));
-                if (position && node.x !== undefined && node.y !== undefined) {
-                  position.x = node.x;
-                  position.y = node.y;
-                }
               }}
               onNodeClick={(node) => setSelectedNodeId(String(node.id))}
             />
@@ -1058,26 +987,58 @@ export function MuleNetwork({
         />
       </div>
 
-      {/* Selected Node Inspector */}
+      {/* Selected Account Inspector */}
       <div className="rounded-xl bg-[#18181B] border border-[#27272A] p-4 flex flex-col justify-between">
         {!selectedNode ? (
           <div className="my-auto text-center py-12 space-y-1.5">
             <p className="text-xs font-medium text-[#FAFAFA]">
-              No node selected
+              No account selected
             </p>
             <p className="text-[11px] text-[#71717A]">
               Click any node in the graph to inspect risk intelligence.
             </p>
           </div>
-        ) : (
+        ) : (() => {
+          const effLayer = selectedLayer ?? resolveCascadeLayer(selectedNode, links) ?? 0;
+          const layerRole = LAYER_NAMES[effLayer] ?? "account";
+          const bankLabel = selectedNode.bankId || "DPIP";
+          const ifscMask = selectedNode.maskedBranchIfsc || selectedNode.branchIfsc || "DPIP****0000";
+          const shortToken =
+            selectedNode.id.length > 16
+              ? `${selectedNode.id.slice(0, 8)}...${selectedNode.id.slice(-8)}`
+              : selectedNode.id;
+          const moneyInCount = incomingLinks.length;
+          const moneyInAmt = incomingTotal > 0 ? incomingTotal : (selectedNode.totalInflow ?? 0);
+          const victimHops =
+            selectedNode.hopsToFlagged !== null && selectedNode.hopsToFlagged < 99
+              ? selectedNode.hopsToFlagged
+              : effLayer;
+          const elapsedMin = (() => {
+            if (!selectedNode.lastUpdated) return 0;
+            const ms = Date.now() - Date.parse(selectedNode.lastUpdated);
+            if (!Number.isFinite(ms) || ms < 0) return 0;
+            return Math.max(0, Math.round(ms / 60000));
+          })();
+          const accountStatus = selectedNode.held
+            ? { label: "ON HOLD", color: "#FACC15" }
+            : selectedNode.dpipStatus === "DISPUTED_UNDER_INTERBANK_REVIEW"
+              ? { label: "DISPUTED", color: "#F59E0B" }
+              : selectedNode.dpipStatus === "REVOKED_VERIFIED_CLEAN" || selectedNode.riskTier === "LOW"
+                ? { label: "CLEAR", color: "#34D399" }
+                : selectedNode.riskTier === "HIGH"
+                  ? { label: "HIGH RISK", color: "#E05C65" }
+                  : { label: "MONITOR", color: "#F59E0B" };
+          const heldAmt = selectedNode.held ? moneyInAmt : 0;
+
+          return (
         <>
-        <div className="space-y-4">
+        <div className="space-y-3.5">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-medium uppercase tracking-wider text-slate-400">
-              Selected Node Details
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+              SELECTED ACCOUNT
             </span>
             <span
-              className="rounded-full bg-[#1C2430] px-2.5 py-0.5 text-[11px] font-medium"
+              className="rounded-full bg-[#1C2430] px-2.5 py-0.5 text-[11px] font-semibold"
               style={{ color: RISK_COLORS[selectedNode.riskTier] }}
             >
               {selectedNode.riskTier}
@@ -1085,146 +1046,69 @@ export function MuleNetwork({
           </div>
 
           <div>
-            <div className="text-lg font-semibold text-white">
-              {selectedNode.label}
+            <div className="text-base font-semibold text-white">
+              {selectedNode.label} · {layerRole}
             </div>
             <div className="text-xs text-slate-400 mt-0.5">
-              {selectedNode.role} • {selectedNode.bankNode ?? "Unavailable"}
+              Bank {bankLabel} ({ifscMask}) · seen only as a token
             </div>
           </div>
 
-          <div className="p-3 rounded-lg bg-[#080D18] border border-slate-800 space-y-1.5 text-xs">
-            <div className="flex justify-between gap-2 items-start">
-              <span className="text-slate-400 shrink-0">Pseudonymous PPRT:</span>
-              <span className="font-mono text-[#00D4AA] break-all text-right max-w-[195px]">
-                {selectedNode.id || selectedNode.pprt}
-              </span>
+          <div className="p-3 rounded-lg bg-[#080D18] border border-slate-800 space-y-2 text-xs">
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-slate-400 shrink-0">Token</span>
+              <button
+                type="button"
+                title="Click to copy full PPRT token"
+                onClick={() => {
+                  if (typeof navigator !== "undefined" && navigator.clipboard) {
+                    void navigator.clipboard.writeText(selectedNode.id);
+                    setCopiedTokenId(selectedNode.id);
+                    setTimeout(() => setCopiedTokenId((cur) => (cur === selectedNode.id ? null : cur)), 1500);
+                  }
+                }}
+                className="font-mono text-[#00D4AA] hover:underline truncate text-right cursor-pointer"
+              >
+                {copiedTokenId === selectedNode.id ? "Copied!" : shortToken}
+              </button>
             </div>
-            <div className="flex justify-between">
-              <span className="text-slate-400">Bank Affiliation:</span>
-              <span className="text-white">
-                {selectedNode.bankId
-                  ? `${selectedNode.bankId} (${selectedNode.maskedBranchIfsc ?? selectedNode.branchIfsc ?? "DPIP"})`
-                  : (selectedNode.bankNode ?? "Unavailable")}
-              </span>
-            </div>
-            {selectedNode.branchIfsc && (
-              <div className="flex justify-between">
-                <span className="text-slate-400">Home Branch (DPIP):</span>
-                <span className="font-mono text-slate-200">
-                  {selectedNode.maskedBranchIfsc ?? selectedNode.branchIfsc}
-                </span>
-              </div>
-            )}
-            <div className="flex justify-between">
-              <span className="text-slate-400">Risk Score:</span>
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-slate-400">Layer</span>
               <span className="font-mono text-white">
-                {selectedNode.riskScore !== null ? selectedNode.riskScore.toFixed(2) : "Unavailable"}
+                L{effLayer} · {layerRole}
               </span>
             </div>
-            <div className="flex justify-between">
-              <span className="text-slate-400">Taint Score (γ=0.75):</span>
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-slate-400">Money in</span>
               <span className="font-mono text-white">
-                {selectedNode.taintScore !== null ? selectedNode.taintScore.toFixed(2) : "Unavailable"}
+                {moneyInCount} · ₹{formatInr(moneyInAmt)}
               </span>
             </div>
-            <div className="flex justify-between">
-              <span className="text-slate-400">15m Pass-Through:</span>
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-slate-400">From victim</span>
               <span className="font-mono text-white">
-                {selectedNode.passthrough15m !== null
-                  ? `${Math.round(selectedNode.passthrough15m * 100)}%`
-                  : "Unavailable"}
+                {victimHops} {victimHops === 1 ? "hop" : "hops"} · {elapsedMin < 1 ? "<1" : elapsedMin} min
               </span>
             </div>
-            {(selectedNode.modelTier || selectedNode.knownMule) && (
-              <div className="flex justify-between">
-                <span className="text-slate-400">Mule model (bank data):</span>
-                <span className="font-mono text-white">
-                  {selectedNode.knownMule
-                    ? "Flagged by its bank"
-                    : `${selectedNode.modelTier}${
-                        typeof selectedNode.modelProbability === "number"
-                          ? ` (${Math.round(selectedNode.modelProbability * 100)}% chance)`
-                          : ""
-                      }`}
-                </span>
-              </div>
-            )}
-            {selectedNode.liveRing && (
-              <div className="flex justify-between">
-                <span className="text-slate-400">Live mule ring:</span>
-                <span className={`font-mono ${selectedNode.held ? "text-[#FACC15]" : "text-[#FF4757]"}`}>
-                  {selectedNode.held ? "On hold (holding ring money)" : "Money relayed through here"}
-                </span>
-              </div>
-            )}
-            {typeof selectedNode.layer === "number" && (
-              <div className="flex justify-between">
-                <span className="text-slate-400">Mule view layer:</span>
-                <span className="font-mono text-white">
-                  {selectedNode.layer === 0
-                    ? "Risky account"
-                    : `${selectedNode.layer} step${selectedNode.layer > 1 ? "s" : ""} from a risky account`}
-                  {(selectedNode.hiddenNeighbours ?? 0) > 0 ? ` · ${selectedNode.hiddenNeighbours} hidden` : ""}
-                </span>
-              </div>
-            )}
-            <div className="flex justify-between">
-              <span className="text-slate-400">Hops to Flagged:</span>
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-slate-400">Status</span>
+              <span className="font-mono font-semibold" style={{ color: accountStatus.color }}>
+                {accountStatus.label}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-slate-400">Held</span>
               <span className="font-mono text-white">
-                {selectedNode.hopsToFlagged !== null ? selectedNode.hopsToFlagged : "Unavailable"}
+                {selectedNode.held ? `₹${formatInr(heldAmt)} · 60 min` : "₹0 · —"}
               </span>
             </div>
-            <div className="flex justify-between">
-              <span className="text-slate-400">Incoming (Count / Amt):</span>
-              <span className="font-mono text-white">
-                {incomingLinks.length} / ₹{formatInr(selectedNode.totalInflow ?? incomingTotal)}
-              </span>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-slate-400">Outgoing (Count / Amt):</span>
-              <span className="font-mono text-white">
-                {outgoingLinks.length} / ₹{formatInr(selectedNode.totalOutflow ?? outgoingTotal)}
-              </span>
-            </div>
-            {selectedLayer !== undefined && (
-              <div className="flex justify-between">
-                <span className="text-slate-400">Cascade Layer:</span>
-                <span className="font-mono text-white">
-                  {LAYER_NAMES[selectedLayer] ? `L${selectedLayer} · ${LAYER_NAMES[selectedLayer]}` : `L${selectedLayer}`}
-                </span>
-              </div>
-            )}
-            {selectedNode.dpipStatus && (
-              <div className="flex justify-between gap-2">
-                <span className="text-slate-400 shrink-0">DPIP Registry:</span>
-                <span
-                  className={`font-mono text-right break-all ${
-                    selectedNode.dpipStatus === "REVOKED_VERIFIED_CLEAN"
-                      ? "text-[#00D4AA]"
-                      : "text-[#FACC15]"
-                  }`}
-                >
-                  {selectedNode.dpipStatus}
-                </span>
-              </div>
-            )}
           </div>
 
-          {selectedNode.reasonCodes.length > 0 && (
-            <div className="flex flex-wrap gap-1">
-              {selectedNode.reasonCodes.map((code) => (
-                <span
-                  key={code}
-                  className="px-2 py-0.5 rounded bg-[#080D18] border border-slate-700 font-mono text-[10px] text-slate-300"
-                >
-                  {code}
-                </span>
-              ))}
-            </div>
-          )}
+          <p className="text-[11px] italic text-slate-400">
+            &ldquo;Bank {bankLabel} checks it, then releases or keeps the hold.&rdquo;
+          </p>
 
-          <div>
+          <div className="space-y-1.5 pt-0.5">
             <button
               type="button"
               disabled={notifyingBank}
@@ -1255,19 +1139,13 @@ export function MuleNetwork({
                   setNotifyingBank(false);
                 }
               }}
-              className="w-full py-2 px-3 rounded-lg bg-[#FF4757]/15 hover:bg-[#FF4757]/25 border border-[#FF4757]/40 text-[#FF4757] text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
+              className="w-full py-1.5 px-3 rounded-lg bg-[#FF4757]/15 hover:bg-[#FF4757]/25 border border-[#FF4757]/40 text-[#FF4757] text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
             >
               <ShieldAlert className="w-3.5 h-3.5" />
               <span>
                 {notifyingBank ? "Sending DPIP Alert..." : "Notify Home Bank (DPIP Freeze)"}
               </span>
             </button>
-            {notifyStatusByNode[selectedNode.id] && (
-              <div className="mt-2 px-2.5 py-1.5 rounded-lg bg-[#00D4AA]/10 border border-[#00D4AA]/30 text-[11px] text-[#00D4AA] flex items-center gap-1.5">
-                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                <span className="truncate">{notifyStatusByNode[selectedNode.id]}</span>
-              </div>
-            )}
 
             <button
               type="button"
@@ -1325,7 +1203,7 @@ export function MuleNetwork({
                   setLoadingEddReport(false);
                 }
               }}
-              className="mt-2 w-full py-2 px-3 rounded-lg bg-[#111C2E] hover:bg-[#192840] border border-slate-700 hover:border-[#00D4AA]/60 text-[#E2E8F0] text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
+              className="w-full py-1.5 px-3 rounded-lg bg-[#111C2E] hover:bg-[#192840] border border-slate-700 hover:border-[#00D4AA]/60 text-[#E2E8F0] text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
             >
               <FileText className="w-3.5 h-3.5 text-[#00D4AA]" />
               <span>
@@ -1334,16 +1212,11 @@ export function MuleNetwork({
                   : "Download EDD Evidence Packet"}
               </span>
             </button>
-            {eddError && (
-              <div className="mt-2 px-2.5 py-1.5 rounded-lg bg-[#FF4757]/10 border border-[#FF4757]/30 text-[11px] text-[#FF4757]">
-                {eddError}
-              </div>
-            )}
 
             {(selectedNode.riskTier === "HIGH" ||
               selectedNode.held ||
               Boolean(selectedNode.dpipStatus)) && (
-              <div className="mt-2 grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
                 <button
                   type="button"
                   disabled={dpipActionBusy}
@@ -1378,7 +1251,7 @@ export function MuleNetwork({
                       setDpipActionBusy(false);
                     }
                   }}
-                  className="py-2 px-2.5 rounded-lg bg-[#00D4AA]/15 hover:bg-[#00D4AA]/25 border border-[#00D4AA]/40 text-[#00D4AA] text-[11px] font-medium inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
+                  className="py-1.5 px-2 rounded-lg bg-[#00D4AA]/15 hover:bg-[#00D4AA]/25 border border-[#00D4AA]/40 text-[#00D4AA] text-[11px] font-medium inline-flex items-center justify-center gap-1 transition-colors cursor-pointer disabled:opacity-60"
                 >
                   <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
                   <span>Verify Clean &amp; Revoke Freeze</span>
@@ -1409,55 +1282,30 @@ export function MuleNetwork({
                       setDpipActionBusy(false);
                     }
                   }}
-                  className="py-2 px-2.5 rounded-lg bg-[#F59E0B]/15 hover:bg-[#F59E0B]/25 border border-[#F59E0B]/40 text-[#FCD34D] text-[11px] font-medium inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
+                  className="py-1.5 px-2 rounded-lg bg-[#F59E0B]/15 hover:bg-[#F59E0B]/25 border border-[#F59E0B]/40 text-[#FCD34D] text-[11px] font-medium inline-flex items-center justify-center gap-1 transition-colors cursor-pointer disabled:opacity-60"
                 >
                   <Scale className="w-3.5 h-3.5 shrink-0" />
                   <span>Raise Inter-Bank Dispute</span>
                 </button>
               </div>
             )}
-          </div>
 
-          <div>
-            <div className="text-xs font-medium text-slate-300 mb-2">
-              Connected Edges
-            </div>
-            <div className="space-y-1.5">
-              {links
-                .filter(
-                  (l) => l.source === selectedNode.id || l.target === selectedNode.id
-                )
-                .map((l, idx) => {
-                  const linkTier = getLinkTier(l);
-                  return (
-                    <div
-                      key={idx}
-                      className="px-2.5 py-1.5 rounded-lg bg-[#080D18] border border-slate-800 text-[11px] flex items-center justify-between"
-                    >
-                      <span className="text-slate-200">{l.hopLabel}</span>
-                      <span style={{ color: RISK_COLORS[l.status === "HELD" ? "MEDIUM" : linkTier] }}>
-                        {l.status === "HELD"
-                          ? "Stopped (held)"
-                          : linkTier === "HIGH"
-                            ? "High Risk"
-                            : linkTier === "MEDIUM"
-                              ? "Medium Risk"
-                              : "Clean"}
-                      </span>
-                    </div>
-                  );
-                })}
-            </div>
+            {notifyStatusByNode[selectedNode.id] && (
+              <div className="px-2.5 py-1.5 rounded-lg bg-[#00D4AA]/10 border border-[#00D4AA]/30 text-[11px] text-[#00D4AA] flex items-center gap-1.5">
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">{notifyStatusByNode[selectedNode.id]}</span>
+              </div>
+            )}
+            {eddError && (
+              <div className="px-2.5 py-1.5 rounded-lg bg-[#FF4757]/10 border border-[#FF4757]/30 text-[11px] text-[#FF4757]">
+                {eddError}
+              </div>
+            )}
           </div>
-        </div>
-
-        <div className="mt-4 pt-3 border-t border-slate-800 text-[10px] text-slate-400">
-          {isDemoTopology
-            ? "Simulated demo topology. Live Redis multi-hop state binds in live mode."
-            : "Live pseudonymous network topology."}
         </div>
         </>
-        )}
+          );
+        })()}
       </div>
 
       {eddReport && (
