@@ -46,7 +46,7 @@ def main() -> None:
     p.add_argument("--env-file", default=None, help="Read OPRF_SECRET_KEY / REDIS_URL from this .env")
     args = p.parse_args()
     for env in ([Path(args.env_file)] if args.env_file else []) + [HERE / ".env", HERE.parent / ".env"]:
-        load_dotenv(env)
+        load_dotenv(env, encoding="utf-8-sig")  # utf-8-sig: tolerate a BOM (Windows editors)
 
     if not os.getenv("OPRF_SECRET_KEY"):
         raise SystemExit("OPRF_SECRET_KEY is not set (backend/.env or the environment).")
