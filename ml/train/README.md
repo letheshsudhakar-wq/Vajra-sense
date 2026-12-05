@@ -110,8 +110,25 @@ python ml/train/train_mule.py --mode lite --input-root /tmp/fx --out /tmp/fx/mod
 The fixture plants an obvious mule pattern, so its near-perfect AP means nothing. It only checks
 that the pipeline runs from start to finish.
 
-## Next: use it in the app
+## Use it in the app
 
-Load `scores_eval.parquet` into Redis keyed by each account's PPRT (score, tier and reasons). Then
-`/v1/risk/score` returns the model's score and reasons instead of the rule-based blend, using the
-cut-offs from `model_mule.joblib`.
+The app checks a payee by UPI ID, and the model scores accounts. S5 `vpa_directory` links the two.
+
+1. **Export payee scores** (on Kaggle, or locally with `vpa_directory.parquet` downloaded from S5):
+   ```bash
+   python ml/train/export_app_scores.py --scores mule_model/scores_eval.parquet        --model mule_model/model_mule.joblib --vpa vpa_directory.parquet        --negative negative_registry.parquet --out app_scores
+   ```
+   This writes `app_scores.csv.gz`, `app_meta.json` and `demo_payees.csv` (UPI IDs to try in the demo).
+   Only behavioural reasons are kept; age, state, occupation, income and branch never reach a user.
+2. **Load into Redis** with the deployed backend's `OPRF_SECRET_KEY` and `REDIS_URL`:
+   ```bash
+   cd backend && python load_mule_scores.py ../app_scores --env-file path/to/.env
+   ```
+   Each UPI ID becomes its PPRT first, so Redis stores tokens only. About 1.5 ms per UPI ID.
+3. `/v1/risk/score` looks up the payee's PPRT in `vajra-model:mule`. If it's there, the calibrated
+   score replaces the legacy model. The model's cut-offs map to the app's tier lines (MEDIUM 0.40,
+   HIGH 0.75), known mules score 0.95, and the reasons come from the model.
+   `graph_metrics.mule_model` shows the probability, tier and quarter. `/health` reports `mule_scores`.
+   `/v1/demo/reset` doesn't touch these keys.
+
+Don't commit `app_scores/` or `mule_model/`; they're derived from the RBIH data.

@@ -89,6 +89,30 @@ const REASON_DICTIONARY: Record<
     commandCentreText:
       "Payer active voice call coercion boost applied.",
   },
+  BANK_FLAGGED_MULE_ACCOUNT: {
+    customerText:
+      "This recipient's bank has already flagged the account as a money mule.",
+    commandCentreText:
+      "Account flagged as a mule by its bank before the scored quarter.",
+  },
+  MULE_MODEL_HIGH: {
+    customerText:
+      "This recipient's account activity closely matches accounts used to move scam money.",
+    commandCentreText:
+      "Mule model HIGH tier (calibrated, cut-off set for 50% precision on out-of-time validation).",
+  },
+  MULE_MODEL_MEDIUM: {
+    customerText:
+      "Some of this recipient's account activity resembles accounts used to move scam money.",
+    commandCentreText:
+      "Mule model MEDIUM tier (cut-off warns at most 0.5% of genuine accounts on validation).",
+  },
+  MULE_MODEL_LOW: {
+    customerText:
+      "The recipient's bank activity shows no mule pattern.",
+    commandCentreText:
+      "Mule model LOW tier for this payee's account.",
+  },
   PAYEE_NAME_LISTING_MISMATCH: {
     customerText:
       "Payee name does not match the QR code or listing.",

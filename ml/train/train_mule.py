@@ -91,6 +91,13 @@ REASONS = {
     "d_mobile_changes_90d": "Registered mobile number changed recently",
     "d_active_call_flag_share": "Sessions during active phone calls",
     "d_screen_share_flag_share": "Screen sharing during sessions",
+    "d_sessions": "Unusually many app sessions",
+    "d_session_devices": "Used from several devices",
+    "h_cp_in": "Money received from many different payers over six months",
+    "w_sum_dr": "Unusually large amount sent out",
+    "w_cash_dr_amt": "Large cash withdrawals",
+    "w_n_cr": "Many incoming payments",
+    "w_max_cr": "A very large single payment received",
 }
 
 LGB_PARAMS = {

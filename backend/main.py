@@ -55,6 +55,11 @@ OPRF_SECRET_KEY_RAW = os.getenv("OPRF_SECRET_KEY", "")
 # output: it keeps an unknown payee out of the "proven safe" band without inventing data.
 # 0.20 alone stays LOW; with a high amount or risky payer context it reaches MEDIUM.
 UNSEEN_PAYEE_BASELINE = 0.20
+# Mule model scores, loaded by load_mule_scores.py (keyed by PPRT; outside vajra:* so demo reset keeps them).
+MULE_KEY = "vajra-model:mule"
+MULE_META_KEY = "vajra-model:mule:meta"
+MULE_FIELD_HEX = 32
+MULE_META_TTL_S = 60.0
 
 TAINT_DECAY = 0.75
 TAINT_EPSILON = 0.01
@@ -1031,6 +1036,58 @@ async def _get_node_state(r: aioredis.Redis, node_id: str) -> dict[str, Any]:
     }
 
 
+_mule_meta_cache: dict[str, Any] = {"at": 0.0, "meta": None}
+
+
+async def _get_mule_meta(r: aioredis.Redis) -> Optional[dict[str, Any]]:
+    now = time.monotonic()
+    if now - _mule_meta_cache["at"] > MULE_META_TTL_S:
+        raw = await r.get(MULE_META_KEY)
+        _mule_meta_cache["meta"] = json.loads(raw) if raw else None
+        _mule_meta_cache["at"] = now
+    return _mule_meta_cache["meta"]
+
+
+async def _get_mule_score(r: aioredis.Redis, pprt: str) -> Optional[dict[str, Any]]:
+    """The mule model's score for this payee token, or None if the bank data has no account for it."""
+    try:
+        raw = await r.hget(MULE_KEY, pprt[:MULE_FIELD_HEX].lower())
+        if not raw:
+            return None
+        meta = await _get_mule_meta(r) or {}
+    except Exception as exc:  # a lookup failure must not block the payment check
+        logger.warning("Mule score lookup failed (%s)", exc)
+        return None
+    rec = json.loads(raw)
+    texts = meta.get("reason_text", {})
+    codes = [c for c in (rec.get("r") or "").split("|") if c]
+    cutoffs = meta.get("cutoffs") or {}
+    return {
+        "score": float(rec["s"]),
+        "tier": rec["t"],
+        "known_mule": bool(rec.get("k")),
+        "reason_codes": codes,
+        "reasons": [texts.get(c, c) for c in codes],
+        "window": rec.get("w"),
+        "high": float(cutoffs.get("high", 0.5)),
+        "medium": float(cutoffs.get("medium", 0.05)),
+        "model_created_utc": meta.get("model_created_utc"),
+    }
+
+
+def _mule_display_score(m: dict[str, Any]) -> float:
+    """Map the calibrated mule probability onto the app's 0-1 scale so the model's own cut-offs
+    land on the app's tier lines (MEDIUM 0.40, HIGH 0.75)."""
+    if m["known_mule"]:
+        return 0.95
+    s, hi, med = m["score"], m["high"], min(m["medium"], m["high"])
+    if s >= hi:
+        return round(0.75 + 0.25 * min(1.0, (s - hi) / max(1.0 - hi, 1e-6)), 4)
+    if s >= med:
+        return round(0.40 + 0.35 * (s - med) / max(hi - med, 1e-6), 4)
+    return round(0.40 * s / max(med, 1e-6), 4)
+
+
 def _resolve_target_pprt(raw_identifier: str, explicit_token: Optional[str] = None) -> tuple[str, str]:
     raw_target = raw_identifier.strip()
     is_hex_pprt = len(raw_target) == 128 and all(c in "0123456789abcdefABCDEF" for c in raw_target)
@@ -1118,7 +1175,13 @@ async def health() -> dict[str, Any]:
             redis_ok = bool(pong)
         except Exception:
             redis_ok = False
-    return {"status": "ok" if redis_ok else "degraded", "redis": redis_ok}
+    mule_scores = None
+    if redis_ok:
+        try:
+            mule_scores = int(await redis_client.hlen(MULE_KEY))
+        except Exception:
+            mule_scores = None
+    return {"status": "ok" if redis_ok else "degraded", "redis": redis_ok, "mule_scores": mule_scores}
 
 
 @app.post("/v1/oprf/evaluate", response_model=OPRFEvaluateResponse)
@@ -1330,6 +1393,9 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
     raw_hop = primary_state["hop_distance"]
     hops_to_flagged = raw_hop if (taint_score > 0 and raw_hop is not None and raw_hop < 99) else None
 
+    # Mule model score from the banks' data (RBIH D1-D5), looked up by the payee's PPRT.
+    mule = await _get_mule_score(r, dst_pprt)
+
     in_degree = max(target_state["in_degree"], token_state["in_degree"])
     out_degree = max(target_state["out_degree"], token_state["out_degree"])
     total_received = max(target_state["total_received"], token_state["total_received"])
@@ -1341,7 +1407,8 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
     # features for it: the ML model is skipped and the score comes only from what is actually
     # known (bank token / taint if any, amount, payer context) plus an explicit, labelled
     # no-history baseline (UNSEEN_PAYEE_BASELINE).
-    is_unseen_payee = tx_count == 0 and trust_shield < 0.8
+    # The banks' data counts as history: a payee the mule model has scored is not "unseen".
+    is_unseen_payee = tx_count == 0 and trust_shield < 0.8 and mule is None
 
     passthrough_ratio_15m = round(outflow_15m / inflow_15m, 4) if inflow_15m > 0 else 0.0
     effective_inflow_15m = inflow_15m
@@ -1422,8 +1489,13 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
     ml_raw_prob: Optional[float] = None
     ml_risk = 0.0
     ml_applied = False
-    # Only score with the model when the payee has real history; never on invented inputs.
-    if ml_model_bundle is not None and not is_unseen_payee:
+    if mule is not None:
+        # The mule model (out-of-time validated, calibrated) replaces the legacy 11-feature model.
+        ml_raw_prob = mule["score"]
+        ml_risk = _mule_display_score(mule)
+        ml_applied = True
+    # Legacy model: only when the payee has real history; never on invented inputs.
+    elif ml_model_bundle is not None and not is_unseen_payee:
         try:
             feature_cols = ml_model_bundle["feature_cols"]
             high_threshold = float(ml_model_bundle["high_threshold"])
@@ -1560,7 +1632,18 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
         base_score = min(1.0, max(blended_score, heuristic_score))
         combined = round(min(1.0, base_score + context_risk), 4)
 
-        if ml_risk > 0.0:
+        if mule is not None:
+            if mule["known_mule"]:
+                reason_codes.append("BANK_FLAGGED_MULE_ACCOUNT")
+            elif mule["tier"] == "HIGH":
+                reason_codes.append("MULE_MODEL_HIGH")
+            elif mule["tier"] == "MEDIUM":
+                reason_codes.append("MULE_MODEL_MEDIUM")
+            else:
+                reason_codes.append("MULE_MODEL_LOW")
+                reasons.append("The payee's bank activity shows no mule pattern")
+            reasons.extend(mule["reasons"])
+        elif ml_risk > 0.0:
             reason_codes.append("LGBM_BEHAVIOURAL_RISK_SCORE")
             reasons.append(f"LightGBM behavioural classifier risk signal ({ml_risk:.2f})")
 
@@ -1611,7 +1694,18 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
         "trust_shield": round(trust_shield, 6),
         "ml_model_loaded": ml_model_bundle is not None,
         "ml_applied": ml_applied,
-        "payee_history": "none" if is_unseen_payee else "present",
+        "payee_history": "none" if is_unseen_payee else ("bank_data" if mule is not None else "present"),
+        "mule_model": (
+            {
+                "probability": round(mule["score"], 6),
+                "tier": mule["tier"],
+                "known_mule": mule["known_mule"],
+                "window": mule["window"],
+                "model_created_utc": mule["model_created_utc"],
+            }
+            if mule is not None
+            else None
+        ),
         "tenure_known": tenure_known,
         "ml_raw_prob": round(ml_raw_prob, 6) if ml_raw_prob is not None else None,
         "ml_risk": ml_risk,

@@ -41,3 +41,8 @@ next-env.d.ts
 
 # python
 __pycache__/
+
+# model outputs derived from RBIH data: never commit
+app_scores/
+mule_model/
+*.joblib.tmp
