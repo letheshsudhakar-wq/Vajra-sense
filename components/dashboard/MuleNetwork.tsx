@@ -60,6 +60,8 @@ export interface GraphLink {
   amount: number;
   hop?: number | null;
   hopLabel: string;
+  riskTier?: RiskTier;
+  riskScore?: number | null;
   isMuleEdge: boolean;
   status?: "PENDING" | "COMPLETED" | "CANCELLED" | "FAILED" | "HELD";
 }
@@ -388,6 +390,18 @@ export function MuleNetwork({
     return "#22C55E";
   };
 
+  const getLinkTier = (link: Pick<GraphLink, "riskTier" | "riskScore" | "isMuleEdge">): RiskTier => {
+    if (link.riskTier === "HIGH" || link.riskTier === "MEDIUM" || link.riskTier === "LOW") {
+      return link.riskTier;
+    }
+    if (typeof link.riskScore === "number") {
+      if (link.riskScore >= 0.75) return "HIGH";
+      if (link.riskScore >= 0.4) return "MEDIUM";
+      return "LOW";
+    }
+    return link.isMuleEdge ? "HIGH" : "LOW";
+  };
+
   const handleZoomIn = () => {
     if (!fgRef.current) return;
     const current = fgRef.current.zoom();
@@ -554,17 +568,22 @@ export function MuleNetwork({
             linkDirectionalParticles={(link) => ((link as GraphLink).status === "HELD" ? 0 : 2)}
             linkLineDash={(link) => ((link as GraphLink).status === "HELD" ? [5, 4] : null)}
             linkDirectionalParticleWidth={2.5}
-            linkDirectionalParticleColor={(link) =>
-              (link as GraphLink).isMuleEdge ? "#FF4757" : "#00D4AA"
-            }
-            linkWidth={(link) => ((link as GraphLink).isMuleEdge ? 2.2 : 1.4)}
-            linkColor={(link) =>
-              (link as GraphLink).status === "HELD"
-                ? "rgba(250, 204, 21, 0.8)"
-                : (link as GraphLink).isMuleEdge
-                  ? "rgba(255, 71, 87, 0.65)"
-                  : "rgba(0, 212, 170, 0.45)"
-            }
+            linkDirectionalParticleColor={(link) => {
+              const tier = getLinkTier(link as GraphLink);
+              return tier === "HIGH" ? "#FF4757" : tier === "MEDIUM" ? "#F59E0B" : "#00D4AA";
+            }}
+            linkWidth={(link) => {
+              const tier = getLinkTier(link as GraphLink);
+              return tier === "HIGH" ? 2.4 : tier === "MEDIUM" ? 2.0 : 1.4;
+            }}
+            linkColor={(link) => {
+              const gl = link as GraphLink;
+              if (gl.status === "HELD") return "rgba(250, 204, 21, 0.8)";
+              const tier = getLinkTier(gl);
+              if (tier === "HIGH") return "rgba(255, 71, 87, 0.65)";
+              if (tier === "MEDIUM") return "rgba(245, 158, 11, 0.65)";
+              return "rgba(0, 212, 170, 0.45)";
+            }}
             linkCanvasObjectMode={() => "after"}
             linkCanvasObject={(linkObj, ctx) => {
               const link = linkObj as unknown as {
@@ -572,6 +591,8 @@ export function MuleNetwork({
                 target: { x?: number; y?: number };
                 amount?: number;
                 hop?: number | null;
+                riskTier?: RiskTier;
+                riskScore?: number | null;
                 isMuleEdge?: boolean;
                 status?: string;
               };
@@ -587,6 +608,11 @@ export function MuleNetwork({
               const midX = (link.source.x + link.target.x) / 2;
               const midY = (link.source.y + link.target.y) / 2 - 9;
               const held = link.status === "HELD";
+              const tier = getLinkTier({
+                riskTier: link.riskTier,
+                riskScore: link.riskScore,
+                isMuleEdge: Boolean(link.isMuleEdge),
+              });
               const hopPrefix =
                 typeof link.hop === "number" && Number.isFinite(link.hop)
                   ? `H${link.hop} · `
@@ -600,7 +626,13 @@ export function MuleNetwork({
               ctx.fillRect(midX - textW / 2 - 4, midY - 7, textW + 8, 13);
               ctx.textAlign = "center";
               ctx.textBaseline = "middle";
-              ctx.fillStyle = held ? "#FACC15" : link.isMuleEdge ? "#FCA5A5" : "#6EE7B7";
+              ctx.fillStyle = held
+                ? "#FACC15"
+                : tier === "HIGH"
+                  ? "#FCA5A5"
+                  : tier === "MEDIUM"
+                    ? "#FCD34D"
+                    : "#6EE7B7";
               ctx.fillText(text, midX, midY);
               ctx.restore();
             }}
@@ -1017,25 +1049,36 @@ export function MuleNetwork({
                 .filter(
                   (l) => l.source === selectedNode.id || l.target === selectedNode.id
                 )
-                .map((l, idx) => (
-                  <div
-                    key={idx}
-                    className="px-2.5 py-1.5 rounded-lg bg-[#080D18] border border-slate-800 text-[11px] flex items-center justify-between"
-                  >
-                    <span className="text-slate-200">{l.hopLabel}</span>
-                    <span
-                      className={
-                        l.status === "HELD"
-                          ? "text-[#FACC15]"
-                          : l.isMuleEdge
-                            ? "text-[#FF4757]"
-                            : "text-[#00D4AA]"
-                      }
+                .map((l, idx) => {
+                  const linkTier = getLinkTier(l);
+                  return (
+                    <div
+                      key={idx}
+                      className="px-2.5 py-1.5 rounded-lg bg-[#080D18] border border-slate-800 text-[11px] flex items-center justify-between"
                     >
-                      {l.status === "HELD" ? "Stopped (held)" : l.isMuleEdge ? "Taint Decay" : "Clean"}
-                    </span>
-                  </div>
-                ))}
+                      <span className="text-slate-200">{l.hopLabel}</span>
+                      <span
+                        className={
+                          l.status === "HELD"
+                            ? "text-[#FACC15]"
+                            : linkTier === "HIGH"
+                              ? "text-[#FF4757]"
+                              : linkTier === "MEDIUM"
+                                ? "text-[#F59E0B]"
+                                : "text-[#00D4AA]"
+                        }
+                      >
+                        {l.status === "HELD"
+                          ? "Stopped (held)"
+                          : linkTier === "HIGH"
+                            ? "High Risk"
+                            : linkTier === "MEDIUM"
+                              ? "Medium Risk"
+                              : "Clean"}
+                      </span>
+                    </div>
+                  );
+                })}
             </div>
           </div>
         </div>

@@ -623,6 +623,28 @@ class TxIngestRequest(BaseModel):
         default=None,
         description="Optional per-request override for the 3-layer mule distribution cascade.",
     )
+    risk_score: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description="Optional pre-PIN assessed risk score [0.0, 1.0].",
+    )
+    risk_tier: Optional[Literal["LOW", "MEDIUM", "HIGH", "UNKNOWN"]] = Field(
+        default=None,
+        description="Optional pre-PIN assessed risk tier (LOW | MEDIUM | HIGH | UNKNOWN).",
+    )
+    reasons: Optional[list[str]] = Field(
+        default=None,
+        description="Optional pre-PIN risk reason codes or explanations.",
+    )
+    is_new_payee: bool = Field(
+        default=False,
+        description="Whether payee is unseen by payer.",
+    )
+    context: Optional[dict[str, Any]] = Field(
+        default=None,
+        description="Optional payer context (first_time_payee, source, active_call, name_matches_listing).",
+    )
     metadata: dict[str, Any] = Field(default_factory=dict)
 
     @model_validator(mode="after")
@@ -1671,6 +1693,11 @@ async def _record_cascade_hop(
     cascade_taint_override: Optional[float] = None,
     repeat_payee: bool = False,
     spending_free: bool = False,
+    explicit_risk_score: Optional[float] = None,
+    explicit_risk_tier: Optional[str] = None,
+    explicit_reasons: Optional[list[str]] = None,
+    is_new_payee: bool = False,
+    context: Optional[dict[str, Any]] = None,
     pending_events: Optional[list[tuple[str, dict[str, Any]]]] = None,
 ) -> tuple[float, float, list[TaintedNodeUpdate], Optional[dict[str, Any]]]:
     """Persist one transaction hop in Redis, propagate taint, and publish a tx_ingested SSE frame."""
@@ -1748,17 +1775,93 @@ async def _record_cascade_hop(
     receiver_taint = float(dst_data.get("taint") or dst_data.get("taint_score") or 0.0)
     receiver_trust_shield = float(dst_data.get("trust_shield", 0.0))
 
-    if receiver_trust_shield >= 0.8 or receiver_taint < 0.40:
-        risk_tier = "LOW"
-    elif receiver_taint >= 0.75:
-        risk_tier = "HIGH"
+    rank = {"LOW": 0, "MEDIUM": 1, "HIGH": 2}
+    if cascade_taint_override is not None:
+        computed_score = round(max(receiver_taint, float(cascade_taint_override)), 6)
+    elif receiver_trust_shield >= 0.8:
+        computed_score = round(min(0.24, receiver_taint * 0.3), 4) if receiver_taint > 0 else 0.0
     else:
-        risk_tier = "MEDIUM"
+        dst_mule = await _get_mule_score(r, dst)
+        dst_ml_risk = _mule_display_score(dst_mule) if dst_mule is not None else 0.0
+        tx_cnt_int = int(dst_data.get("tx_count") or 0)
+        unseen_base = UNSEEN_PAYEE_BASELINE if (hop == 1 and tx_cnt_int <= 1 and dst_mule is None) else 0.0
+        amount_risk = 0.20 if amount >= 50000 else (0.10 if amount >= 10000 else 0.0)
+        new_payee_risk = 0.08 if is_new_payee else 0.0
+        ctx = context or {}
+        ctx_risk = (
+            (0.12 if ctx.get("active_call") else 0.0)
+            + (0.08 if ctx.get("name_matches_listing") is False else 0.0)
+            + (0.05 if (ctx.get("first_time_payee") and str(ctx.get("source", "")).strip().lower() == "qr") else 0.0)
+        )
+        heuristic_floor = min(1.0, receiver_taint * 0.70 + unseen_base + amount_risk + new_payee_risk)
+        computed_score = round(min(1.0, max(receiver_taint, dst_ml_risk, heuristic_floor + ctx_risk)), 6)
+
+    pre_pin_score = float(explicit_risk_score) if explicit_risk_score is not None else 0.0
+    final_score = round(min(1.0, max(computed_score, pre_pin_score)), 6)
+
+    if receiver_trust_shield >= 0.8 and explicit_risk_tier not in ("MEDIUM", "HIGH"):
+        score_tier = "LOW"
+    elif final_score >= 0.75:
+        score_tier = "HIGH"
+    elif final_score >= 0.40:
+        score_tier = "MEDIUM"
+    else:
+        score_tier = "LOW"
+
+    if explicit_risk_tier in rank and rank[explicit_risk_tier] > rank[score_tier]:
+        risk_tier = explicit_risk_tier
+        if risk_tier == "HIGH" and final_score < 0.75:
+            final_score = 0.75
+        elif risk_tier == "MEDIUM" and final_score < 0.40:
+            final_score = 0.40
+    else:
+        risk_tier = score_tier
+
+    effective_reasons = list(explicit_reasons or [])
+    if not effective_reasons:
+        raw_existing_reasons = dst_data.get("reason_codes")
+        if raw_existing_reasons:
+            try:
+                parsed_r = json.loads(raw_existing_reasons)
+                if isinstance(parsed_r, list):
+                    effective_reasons = [str(item) for item in parsed_r]
+            except Exception:
+                pass
+
+    edge_taint = (
+        round(float(cascade_taint_override), 6)
+        if cascade_taint_override is not None
+        else round(
+            max(receiver_taint, final_score)
+            if (risk_tier != "LOW" and receiver_trust_shield < 0.8) or explicit_risk_tier in ("MEDIUM", "HIGH")
+            else receiver_taint,
+            6,
+        )
+    )
+    taint_rounded = edge_taint
+
+    prev_node_risk = float(dst_data.get("risk_score") or 0.0)
+    node_risk_score = round(max(prev_node_risk, final_score), 6)
+    prev_node_tier = dst_data.get("risk_tier")
+    node_risk_tier = (
+        prev_node_tier
+        if prev_node_tier in rank and rank[prev_node_tier] > rank[risk_tier]
+        else risk_tier
+    )
+    node_updates: dict[str, str] = {
+        "risk_score": f"{node_risk_score:.6f}",
+        "risk_tier": node_risk_tier,
+    }
+    if effective_reasons:
+        node_updates["reason_codes"] = json.dumps(effective_reasons)
+    if (risk_tier in ("MEDIUM", "HIGH") and (receiver_trust_shield < 0.8 or explicit_risk_tier in ("MEDIUM", "HIGH"))) and edge_taint > receiver_taint:
+        node_updates["taint"] = f"{edge_taint:.6f}"
+        node_updates["taint_score"] = f"{edge_taint:.6f}"
+        receiver_taint = edge_taint
+    await r.hset(_node_key(dst), mapping=node_updates)
 
     sender_label = _short_node_label(src, src_data)
     receiver_label = _short_node_label(dst, dst_data)
-    edge_taint = cascade_taint_override if cascade_taint_override is not None else receiver_taint
-    taint_rounded = round(edge_taint, 6)
 
     tx_record = {
         "tx_id": tx_id,
@@ -1771,12 +1874,28 @@ async def _record_cascade_hop(
         "amount": str(amount),
         "hop": str(hop),
         "risk_tier": risk_tier,
+        "risk_score": f"{final_score:.6f}",
         "taint_score": f"{taint_rounded:.6f}",
+        "reasons": json.dumps(effective_reasons),
         "is_fraud": "1" if is_fraud else "0",
         "timestamp": now_iso,
         "metadata": json.dumps(metadata),
     }
     await r.hset(_tx_key(tx_id), mapping=tx_record)
+    await r.hset(
+        f"vajra:graph:edge:{src}:{dst}",
+        mapping={
+            "tx_id": tx_id,
+            "src_pprt": src,
+            "dst_pprt": dst,
+            "amount": str(amount),
+            "hop": str(hop),
+            "risk_tier": risk_tier,
+            "risk_score": f"{final_score:.6f}",
+            "taint_score": f"{taint_rounded:.6f}",
+            "timestamp": now_iso,
+        },
+    )
 
     tx_event_payload = {
         "tx_id": tx_id,
@@ -1791,7 +1910,10 @@ async def _record_cascade_hop(
         "src_layer": src_layer,
         "dst_layer": dst_layer,
         "risk_tier": risk_tier,
+        "risk_score": final_score,
         "taint_score": taint_rounded,
+        "reasons": effective_reasons,
+        "reason_codes": effective_reasons,
         "timestamp": now_iso,
         "is_fraud": is_fraud,
         "sender_taint": round(sender_taint, 6),
@@ -1845,6 +1967,8 @@ async def tx_ingest(payload: TxIngestRequest) -> TxIngestResponse:
             dst_taint_val >= 0.70
             or dst_node_meta.get("mulehunter_flag") == "1"
             or payload.is_fraud
+            or payload.risk_tier == "HIGH"
+            or (payload.risk_score is not None and payload.risk_score >= 0.75)
             or (payload.source_taint is not None and payload.source_taint >= 0.70)
             or (
                 dst_mule_score is not None
@@ -1937,6 +2061,11 @@ async def tx_ingest(payload: TxIngestRequest) -> TxIngestResponse:
         tenure_days=payload.tenure_days,
         repeat_payee=repeat_payee,
         spending_free=spending_free,
+        explicit_risk_score=payload.risk_score,
+        explicit_risk_tier=payload.risk_tier,
+        explicit_reasons=payload.reasons,
+        is_new_payee=payload.is_new_payee,
+        context=payload.context,
         pending_events=pending_events,
     )
 
@@ -3200,22 +3329,52 @@ async def get_graph_snapshot(
             inflow_15m = float(data.get("inflow_15m", total_received))
             outflow_15m = float(data.get("outflow_15m", total_sent))
             passthrough_ratio = round(outflow_15m / inflow_15m, 4) if inflow_15m > 0 else 0.0
+            stored_risk_score = (
+                float(data["risk_score"])
+                if data.get("risk_score") not in (None, "")
+                else None
+            )
+            effective_node_score = (
+                stored_risk_score
+                if (trust_shield >= 0.8 and stored_risk_score is not None)
+                else (
+                    round(min(0.24, taint_score * 0.3), 4)
+                    if trust_shield >= 0.8 and taint_score > 0
+                    else round(max(taint_score, stored_risk_score or 0.0), 6)
+                )
+            )
+            stored_risk_tier = data.get("risk_tier")
+            rank = {"LOW": 0, "MEDIUM": 1, "HIGH": 2}
 
-            if trust_shield >= 0.8 or taint_score < 0.40:
+            if trust_shield >= 0.8 and stored_risk_tier not in ("MEDIUM", "HIGH"):
                 risk_tier = "LOW"
-            elif taint_score >= 0.75:
+            elif effective_node_score >= 0.75:
                 risk_tier = "HIGH"
-            else:
+            elif effective_node_score >= 0.40:
                 risk_tier = "MEDIUM"
+            else:
+                risk_tier = "LOW"
+
+            if stored_risk_tier in rank and rank[stored_risk_tier] > rank[risk_tier]:
+                if trust_shield < 0.8 or stored_risk_tier in ("MEDIUM", "HIGH"):
+                    risk_tier = stored_risk_tier
 
             model = json.loads(raw_score) if raw_score else None
             model_tier = model["t"] if model else None
             known_mule = bool(model and model.get("k"))
-            rank = {"LOW": 0, "MEDIUM": 1, "HIGH": 2}
             if known_mule:
                 risk_tier = "HIGH"
             elif model_tier and trust_shield < 0.8 and rank[model_tier] > rank[risk_tier]:
                 risk_tier = model_tier
+
+            parsed_reasons: list[str] = []
+            if data.get("reason_codes"):
+                try:
+                    raw_reasons = json.loads(data["reason_codes"])
+                    if isinstance(raw_reasons, list):
+                        parsed_reasons = [str(item) for item in raw_reasons]
+                except Exception:
+                    parsed_reasons = []
 
             bank_id, branch_ifsc = _resolve_home_bank(
                 node_id,
@@ -3240,8 +3399,10 @@ async def get_graph_snapshot(
                     "branch_ifsc": branch_ifsc,
                     "masked_branch_ifsc": _mask_ifsc(branch_ifsc),
                     "risk_tier": risk_tier,
+                    "risk_score": round(effective_node_score, 6),
                     "taint_score": round(taint_score, 6),
                     "trust_shield": round(trust_shield, 6),
+                    "reason_codes": parsed_reasons,
                     "hops_to_flagged": hops_to_flagged,
                     "passthrough_ratio_15m": passthrough_ratio,
                     "inflow_15m": round(inflow_15m, 2),
@@ -3280,6 +3441,19 @@ async def get_graph_snapshot(
             dst_node = node_by_id.get(dst)
             src_short = f"pprt_{src[:8]}...{src[-4:]}" if len(src) > 16 else src
             dst_short = f"pprt_{dst[:8]}...{dst[-4:]}" if len(dst) > 16 else dst
+            edge_reasons: list[str] = []
+            if data.get("reasons"):
+                try:
+                    raw_edge_reasons = json.loads(data["reasons"])
+                    if isinstance(raw_edge_reasons, list):
+                        edge_reasons = [str(item) for item in raw_edge_reasons]
+                except Exception:
+                    edge_reasons = []
+            edge_score = float(
+                data.get("risk_score")
+                or data.get("taint_score")
+                or (dst_node["risk_score"] if dst_node else 0.0)
+            )
             edges.append(
                 {
                     "tx_id": data.get("tx_id"),
@@ -3292,7 +3466,9 @@ async def get_graph_snapshot(
                     "amount": float(data.get("amount", 0.0)),
                     "hop": int(data["hop"]) if data.get("hop") is not None and str(data.get("hop")).isdigit() else None,
                     "risk_tier": data.get("risk_tier") or (dst_node["risk_tier"] if dst_node else "LOW"),
+                    "risk_score": round(edge_score, 6),
                     "taint_score": float(data.get("taint_score", dst_node["taint_score"] if dst_node else 0.0)),
+                    "reasons": edge_reasons,
                     "is_fraud": data.get("is_fraud") == "1",
                     "timestamp": data.get("timestamp"),
                     "status": data.get("status") or "COMPLETED",
@@ -3327,6 +3503,7 @@ async def get_graph_snapshot(
                             "amount": 0.0,
                             "hop": None,
                             "risk_tier": dst_node["risk_tier"] if dst_node else "LOW",
+                            "risk_score": dst_node["risk_score"] if dst_node else 0.0,
                             "taint_score": dst_node["taint_score"] if dst_node else 0.0,
                             "is_fraud": False,
                             "timestamp": None,

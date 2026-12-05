@@ -27,7 +27,7 @@ import { ProcessingScreen } from "@/components/mobile/ProcessingScreen";
 import { SuccessScreen } from "@/components/mobile/SuccessScreen";
 
 function MobileRouter() {
-  const { session, apiMode } = usePayment();
+  const { session, apiMode, setActiveCall } = usePayment();
   const { status: healthStatus, health } = useBackendHealth();
   const [cascadeEnabled, setCascadeEnabled] = useState(false);
   const [togglingCascade, setTogglingCascade] = useState(false);
@@ -116,20 +116,33 @@ function MobileRouter() {
 
   return (
     <PhoneShell darkStatusBar={screen === "SCANNER"}>
-      <div className="px-3 py-1 bg-[#111113] text-[#A1A1AA] text-[10px] flex items-center justify-between border-b border-white/10 shrink-0">
+      <div className="px-3 py-1 bg-[#111113] text-[#A1A1AA] text-[10px] flex items-center justify-between gap-2 border-b border-white/10 shrink-0">
         <span className="truncate">VajraSense Demo Controls</span>
-        <button
-          type="button"
-          disabled={togglingCascade}
-          onClick={() => void handleToggleCascade()}
-          className={`px-2 py-0.5 rounded-full border text-[10px] font-medium transition-colors cursor-pointer disabled:opacity-50 ${
-            cascadeEnabled
-              ? "bg-[#EF4444]/20 border-[#EF4444]/60 text-[#FCA5A5]"
-              : "bg-[#18181B] border-[#27272A] text-[#A1A1AA]"
-          }`}
-        >
-          Cascade: {cascadeEnabled ? "ON" : "OFF"}
-        </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => setActiveCall(!session.activeCall)}
+            className={`px-2 py-0.5 rounded-full border text-[10px] font-medium transition-colors cursor-pointer ${
+              session.activeCall
+                ? "bg-[#F59E0B]/20 border-[#F59E0B]/60 text-[#FCD34D]"
+                : "bg-[#18181B] border-[#27272A] text-[#A1A1AA]"
+            }`}
+          >
+            On Call: {session.activeCall ? "ON" : "OFF"}
+          </button>
+          <button
+            type="button"
+            disabled={togglingCascade}
+            onClick={() => void handleToggleCascade()}
+            className={`px-2 py-0.5 rounded-full border text-[10px] font-medium transition-colors cursor-pointer disabled:opacity-50 ${
+              cascadeEnabled
+                ? "bg-[#EF4444]/20 border-[#EF4444]/60 text-[#FCA5A5]"
+                : "bg-[#18181B] border-[#27272A] text-[#A1A1AA]"
+            }`}
+          >
+            Cascade: {cascadeEnabled ? "ON" : "OFF"}
+          </button>
+        </div>
       </div>
       {healthStatus === "waking" && (
         <div className="px-3 py-1 bg-[#18181B] text-[#FAFAFA] text-[11px] flex items-center justify-center gap-2 border-b border-white/10">

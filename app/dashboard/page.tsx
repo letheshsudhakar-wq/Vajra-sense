@@ -10,7 +10,7 @@ import {
   setCascadeMode,
   simulateScenario,
 } from "@/lib/api";
-import type { GraphViewMode, GraphViewSummary, LiveRing, ScenarioTier } from "@/types/api";
+import type { GraphViewMode, GraphViewSummary, LiveRing, RiskTier, ScenarioTier } from "@/types/api";
 import { computeMuleView } from "@/lib/mule-view";
 import { INITIAL_AUDIT_LOGS } from "@/lib/mock-data";
 import { explainReasonCodes } from "@/lib/explainability";
@@ -32,6 +32,17 @@ import {
 } from "@/components/dashboard/MuleNetwork";
 import { PrivacyAudit } from "@/components/dashboard/PrivacyAudit";
 import { DemoControls } from "@/components/dashboard/DemoControls";
+
+const TIER_RANK: Record<RiskTier, number> = {
+  UNKNOWN: 0,
+  LOW: 1,
+  MEDIUM: 2,
+  HIGH: 3,
+};
+
+function maxRiskTier(a: RiskTier, b: RiskTier): RiskTier {
+  return TIER_RANK[a] >= TIER_RANK[b] ? a : b;
+}
 
 const INITIAL_TX_ROWS: DashboardTxRow[] = [
   {
@@ -125,28 +136,33 @@ export default function DashboardPage() {
         p.length > 16 ? `${p.slice(0, 10)}...${p.slice(-4)}` : p;
 
       const hydratedNodes: GraphNode[] = (snapshot.nodes || []).map((n) => {
-        const tier =
+        const nodeScore = typeof n.risk_score === "number" ? n.risk_score : n.taint_score;
+        const tier: RiskTier =
           n.risk_tier === "LOW" || n.risk_tier === "MEDIUM" || n.risk_tier === "HIGH"
             ? n.risk_tier
-            : "LOW";
+            : nodeScore >= 0.75
+              ? "HIGH"
+              : nodeScore >= 0.4
+                ? "MEDIUM"
+                : "LOW";
         return {
           id: n.id,
           label: n.label || shortPprt(n.pprt || n.id),
           pprt: shortPprt(n.pprt || n.id),
-          role: tier === "HIGH" ? "Flagged Node" : "Live Node",
+          role: tier === "HIGH" ? "Flagged Node" : tier === "MEDIUM" ? "Elevated Risk Node" : "Live Node",
           bankNode: n.bank_id ? `${n.bank_id} (${n.masked_branch_ifsc ?? n.branch_ifsc ?? "DPIP"})` : "Live Switch",
           bankId: n.bank_id ?? null,
           branchIfsc: n.branch_ifsc ?? null,
           maskedBranchIfsc: n.masked_branch_ifsc ?? null,
           riskTier: tier,
-          riskScore: n.taint_score,
+          riskScore: nodeScore,
           taintScore: n.taint_score,
           passthrough15m: n.passthrough_ratio_15m ?? null,
           hopsToFlagged: n.hops_to_flagged ?? null,
           totalInflow: n.total_inflow,
           totalOutflow: n.total_outflow,
           layer: typeof n.layer === "number" ? n.layer : undefined,
-          reasonCodes: [],
+          reasonCodes: Array.isArray(n.reason_codes) ? n.reason_codes : [],
           lastUpdated: n.last_seen ?? null,
           val: tier === "HIGH" ? 11 : tier === "MEDIUM" ? 9 : 7,
           modelTier: n.model_tier ?? null,
@@ -184,7 +200,15 @@ export default function DashboardPage() {
           });
         }
         if (!nodeMap.has(dst)) {
-          const tier = e.risk_tier ?? "LOW";
+          const score = e.risk_score ?? e.taint_score ?? 0;
+          const tier: RiskTier =
+            e.risk_tier === "LOW" || e.risk_tier === "MEDIUM" || e.risk_tier === "HIGH"
+              ? e.risk_tier
+              : score >= 0.75
+                ? "HIGH"
+                : score >= 0.4
+                  ? "MEDIUM"
+                  : "LOW";
           nodeMap.set(dst, {
             id: dst,
             label: e.receiver_label || shortPprt(dst),
@@ -192,16 +216,23 @@ export default function DashboardPage() {
             role: "Recipient",
             bankNode: "Live Switch",
             riskTier: tier,
-            riskScore: e.taint_score ?? 0,
-            taintScore: e.taint_score ?? 0,
+            riskScore: score,
+            taintScore: e.taint_score ?? score,
             passthrough15m: null,
             hopsToFlagged: null,
-            reasonCodes: [],
-            val: tier === "HIGH" ? 11 : 8,
+            reasonCodes: Array.isArray(e.reasons) ? e.reasons : [],
+            val: tier === "HIGH" ? 11 : tier === "MEDIUM" ? 9 : 7,
           });
         }
-        const edgeTier = e.risk_tier ?? nodeMap.get(dst)?.riskTier ?? "LOW";
-        const edgeTaint = e.taint_score ?? nodeMap.get(dst)?.taintScore ?? 0;
+        const edgeScore = e.risk_score ?? e.taint_score ?? nodeMap.get(dst)?.riskScore ?? 0;
+        const edgeTier: RiskTier =
+          e.risk_tier === "LOW" || e.risk_tier === "MEDIUM" || e.risk_tier === "HIGH"
+            ? e.risk_tier
+            : edgeScore >= 0.75
+              ? "HIGH"
+              : edgeScore >= 0.4
+                ? "MEDIUM"
+                : (nodeMap.get(dst)?.riskTier ?? "LOW");
         const isHeld = e.status === "HELD";
         hydratedLinks.push({
           txId: e.tx_id ?? null,
@@ -216,7 +247,9 @@ export default function DashboardPage() {
               : e.tx_id
                 ? "Settled"
                 : "Edge",
-          isMuleEdge: edgeTier === "HIGH" || edgeTaint >= 0.75 || Boolean(e.is_fraud),
+          riskTier: edgeTier,
+          riskScore: edgeScore,
+          isMuleEdge: edgeTier === "HIGH" || edgeTier === "MEDIUM" || edgeScore >= 0.4 || Boolean(e.is_fraud),
           status: isHeld ? "HELD" : "COMPLETED",
         });
         if (e.tx_id) {
@@ -254,6 +287,7 @@ export default function DashboardPage() {
           if (!existing) {
             merged.set(incoming.id, incoming);
           } else {
+            const mergedTier = maxRiskTier(existing.riskTier, incoming.riskTier);
             merged.set(incoming.id, {
               ...existing,
               ...incoming,
@@ -262,13 +296,12 @@ export default function DashboardPage() {
                   ? incoming.label
                   : existing.label || incoming.label,
               layer: typeof incoming.layer === "number" ? incoming.layer : existing.layer,
-              riskTier:
-                existing.riskTier === "HIGH" && incoming.riskTier === "LOW"
-                  ? existing.riskTier
-                  : incoming.riskTier,
+              riskTier: mergedTier,
+              riskScore: Math.max(existing.riskScore ?? 0, incoming.riskScore ?? 0),
               taintScore: Math.max(existing.taintScore ?? 0, incoming.taintScore ?? 0),
               totalInflow: Math.max(existing.totalInflow ?? 0, incoming.totalInflow ?? 0),
               totalOutflow: Math.max(existing.totalOutflow ?? 0, incoming.totalOutflow ?? 0),
+              val: mergedTier === "HIGH" ? 11 : mergedTier === "MEDIUM" ? 9 : 7,
               reasonCodes:
                 incoming.reasonCodes.length > 0 ? incoming.reasonCodes : existing.reasonCodes,
             });
@@ -464,20 +497,22 @@ export default function DashboardPage() {
           });
         }
         const existingDst = map.get(dst);
+        const mergedTier = existingDst ? maxRiskTier(existingDst.riskTier, riskTier) : riskTier;
         map.set(dst, {
+          ...existingDst,
           id: dst,
           label: existingDst?.label ?? shortPprt(dst),
           pprt: shortPprt(dst),
-          role: "Recipient",
-          bankNode: "Live Switch",
-          riskTier,
-          riskScore,
-          taintScore,
+          role: existingDst?.role ?? "Recipient",
+          bankNode: existingDst?.bankNode ?? "Live Switch",
+          riskTier: mergedTier,
+          riskScore: Math.max(existingDst?.riskScore ?? 0, riskScore ?? 0),
+          taintScore: Math.max(existingDst?.taintScore ?? 0, taintScore ?? 0),
           passthrough15m: existingDst?.passthrough15m ?? null,
           hopsToFlagged: existingDst?.hopsToFlagged ?? null,
           reasonCodes: reasonCodes.length > 0 ? reasonCodes : (existingDst?.reasonCodes ?? []),
           lastUpdated: event.timestamp ?? new Date().toISOString(),
-          val: riskTier === "HIGH" ? 11 : 8,
+          val: mergedTier === "HIGH" ? 11 : mergedTier === "MEDIUM" ? 9 : 7,
         });
         return Array.from(map.values());
       });
@@ -490,7 +525,9 @@ export default function DashboardPage() {
             target: dst,
             amount,
             hopLabel: "Pending",
-            isMuleEdge: riskTier === "HIGH",
+            riskTier,
+            riskScore,
+            isMuleEdge: riskTier === "HIGH" || riskTier === "MEDIUM",
             status: "PENDING",
           },
         ]);
@@ -513,12 +550,19 @@ export default function DashboardPage() {
           : typeof d.receiver_taint === "number"
             ? d.receiver_taint
             : 0;
-      const riskTier =
+      const riskScore =
+        typeof d.risk_score === "number" ? d.risk_score : taintScore;
+      const incomingReasons = Array.isArray(d.reason_codes)
+        ? d.reason_codes.filter((c): c is string => typeof c === "string")
+        : Array.isArray(d.reasons)
+          ? d.reasons.filter((c): c is string => typeof c === "string")
+          : [];
+      const riskTier: RiskTier =
         d.risk_tier === "LOW" || d.risk_tier === "MEDIUM" || d.risk_tier === "HIGH"
           ? d.risk_tier
-          : taintScore >= 0.75
+          : riskScore >= 0.75
             ? "HIGH"
-            : taintScore >= 0.4
+            : riskScore >= 0.4
               ? "MEDIUM"
               : "LOW";
       const timeSource = typeof d.timestamp === "string" ? d.timestamp : event.timestamp;
@@ -564,26 +608,30 @@ export default function DashboardPage() {
             typeof d.dst_layer === "number"
               ? d.dst_layer
               : existingDst?.layer ?? Math.min(3, Math.max(1, hop));
+          const mergedDstTier = existingDst
+            ? maxRiskTier(existingDst.riskTier, riskTier)
+            : riskTier;
+          const mergedDstScore = Math.max(existingDst?.riskScore ?? 0, riskScore);
           map.set(dst, {
             id: dst,
             label: existingDst?.label ?? receiverLabel,
             pprt: shortPprt(dst),
-            role: existingDst?.role ?? "Recipient",
+            role: mergedDstTier === "HIGH" ? "Flagged Node" : mergedDstTier === "MEDIUM" ? "Elevated Risk Node" : (existingDst?.role ?? "Recipient"),
             bankNode: existingDst?.bankNode ?? "Live Switch",
             bankId: existingDst?.bankId ?? null,
             branchIfsc: existingDst?.branchIfsc ?? null,
             maskedBranchIfsc: existingDst?.maskedBranchIfsc ?? null,
-            riskTier: existingDst?.riskTier && existingDst.riskTier !== "LOW" ? existingDst.riskTier : riskTier,
-            riskScore: existingDst?.riskScore ?? taintScore,
+            riskTier: mergedDstTier,
+            riskScore: mergedDstScore,
             taintScore: Math.max(existingDst?.taintScore ?? 0, taintScore),
             passthrough15m: existingDst?.passthrough15m ?? null,
             hopsToFlagged: existingDst?.hopsToFlagged ?? null,
             totalInflow: (existingDst?.totalInflow ?? 0) + amount,
             totalOutflow: existingDst?.totalOutflow ?? 0,
             layer: inferredDstLayer,
-            reasonCodes: existingDst?.reasonCodes ?? [],
+            reasonCodes: incomingReasons.length > 0 ? incomingReasons : (existingDst?.reasonCodes ?? []),
             lastUpdated: timeSource ?? new Date().toISOString(),
-            val: riskTier === "HIGH" ? 11 : 8,
+            val: mergedDstTier === "HIGH" ? 11 : mergedDstTier === "MEDIUM" ? 9 : 7,
           });
           return Array.from(map.values());
         });
@@ -603,7 +651,9 @@ export default function DashboardPage() {
               amount,
               hop,
               hopLabel: `Hop ${hop}`,
-              isMuleEdge: riskTier === "HIGH" || taintScore >= 0.75 || Boolean(d.is_fraud),
+              riskTier,
+              riskScore,
+              isMuleEdge: riskTier === "HIGH" || riskTier === "MEDIUM" || riskScore >= 0.4 || Boolean(d.is_fraud),
               status: "COMPLETED",
             },
           ];

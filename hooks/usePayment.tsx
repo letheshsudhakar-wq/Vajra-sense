@@ -38,6 +38,7 @@ interface PaymentContextValue {
   openTransactionDetail: (tx: DemoTransaction) => void;
   startSelfTransfer: (fromBank: DemoBankAccount, toBank: DemoBankAccount) => void;
   resetFlowToHome: () => void;
+  setActiveCall: (active: boolean) => void;
   inspectRecipientPrivacy: (vpa: string) => Promise<void>;
 }
 
@@ -47,6 +48,7 @@ const INITIAL_SESSION: PaymentSession = {
   activeTab: "home",
   selectedRecipient: null,
   paymentSource: "upi_id",
+  activeCall: false,
   amount: 0,
   note: "",
   selectedBank: DEMO_BANKS[0],
@@ -147,6 +149,13 @@ export function PaymentProvider({ children }: { children: React.ReactNode }) {
     }));
   }, []);
 
+  const setActiveCall = useCallback((active: boolean) => {
+    setSession((prev) => ({
+      ...prev,
+      activeCall: active,
+    }));
+  }, []);
+
   const selectRecipient = useCallback(
     (recipient: DemoRecipient, openScreen: "CONTACT" | "AMOUNT" = "CONTACT") => {
       setSession((prev) => ({
@@ -243,7 +252,8 @@ export function PaymentProvider({ children }: { children: React.ReactNode }) {
       currentState: PaymentMachineState,
       recipient: DemoRecipient,
       amount: number,
-      paymentSource: "qr" | "upi_id" = "upi_id"
+      paymentSource: "qr" | "upi_id" = "upi_id",
+      activeCall: boolean = false
     ) => {
       const requestSeq = ++riskRequestSeqRef.current;
 
@@ -262,6 +272,7 @@ export function PaymentProvider({ children }: { children: React.ReactNode }) {
         context: {
           first_time_payee: true,
           source: paymentSource,
+          active_call: activeCall,
         },
       });
 
@@ -360,9 +371,10 @@ export function PaymentProvider({ children }: { children: React.ReactNode }) {
       bankState,
       session.selectedRecipient,
       session.amount,
-      session.paymentSource
+      session.paymentSource,
+      session.activeCall
     );
-  }, [runPrePinRiskCheck, session.amount, session.machineState, session.paymentSource, session.selectedRecipient]);
+  }, [runPrePinRiskCheck, session.activeCall, session.amount, session.machineState, session.paymentSource, session.selectedRecipient]);
 
   const retryRiskCheck = useCallback(async () => {
     if (!session.selectedRecipient || session.amount <= 0) return;
@@ -370,9 +382,10 @@ export function PaymentProvider({ children }: { children: React.ReactNode }) {
       session.machineState,
       session.selectedRecipient,
       session.amount,
-      session.paymentSource
+      session.paymentSource,
+      session.activeCall
     );
-  }, [runPrePinRiskCheck, session.amount, session.machineState, session.paymentSource, session.selectedRecipient]);
+  }, [runPrePinRiskCheck, session.activeCall, session.amount, session.machineState, session.paymentSource, session.selectedRecipient]);
 
   const cancelPayment = useCallback(() => {
     // Invalidate any in-flight risk requests and pending tx ID; cancelled payments NEVER ingest
@@ -447,6 +460,7 @@ export function PaymentProvider({ children }: { children: React.ReactNode }) {
       try {
         if (session.cryptoTrace?.derivedPprt) {
           const { pprt: srcPprt } = await derivePprt(DEMO_USER.vpa, apiMode);
+          const prePinRisk = session.riskAssessment;
           await ingestSettledTransaction(
             {
               tx_id: txRef,
@@ -454,6 +468,18 @@ export function PaymentProvider({ children }: { children: React.ReactNode }) {
               dst_pprt: session.cryptoTrace.derivedPprt,
               amount: session.amount,
               ts,
+              ...(prePinRisk && prePinRisk.riskTier !== "UNKNOWN"
+                ? {
+                    risk_score: prePinRisk.riskScore,
+                    risk_tier: prePinRisk.riskTier,
+                    reasons: prePinRisk.reasonCodes,
+                  }
+                : {}),
+              context: {
+                first_time_payee: true,
+                source: session.paymentSource,
+                active_call: session.activeCall,
+              },
             },
             apiMode
           );
@@ -461,7 +487,7 @@ export function PaymentProvider({ children }: { children: React.ReactNode }) {
             eventType: "TX_INGEST",
             pprtSnippet: `pprt_${session.cryptoTrace.derivedPprt.slice(0, 12)}...`,
             detail: `Simulated tx ${txRef} ingested (₹${session.amount})`,
-            tier: session.riskAssessment?.riskTier,
+            tier: prePinRisk?.riskTier,
           });
         }
 
@@ -527,10 +553,12 @@ export function PaymentProvider({ children }: { children: React.ReactNode }) {
     },
     [
       apiMode,
+      session.activeCall,
       session.amount,
       session.cryptoTrace,
       session.note,
-      session.riskAssessment?.riskTier,
+      session.paymentSource,
+      session.riskAssessment,
       session.selectedBank,
       session.selectedRecipient,
       session.selfTargetBank,
@@ -595,6 +623,7 @@ export function PaymentProvider({ children }: { children: React.ReactNode }) {
         openTransactionDetail,
         startSelfTransfer,
         resetFlowToHome,
+        setActiveCall,
         inspectRecipientPrivacy,
       }}
     >

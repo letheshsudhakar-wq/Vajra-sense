@@ -45,6 +45,7 @@ export interface PaymentSession {
   activeTab: "home" | "money" | "you";
   selectedRecipient: DemoRecipient | null;
   paymentSource: "qr" | "upi_id";
+  activeCall: boolean;
   amount: number;
   note: string;
   selectedBank: DemoBankAccount;

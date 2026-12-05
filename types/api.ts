@@ -53,6 +53,11 @@ export interface TxIngestRequest {
   dst_pprt: string;
   amount: number;
   ts: number;
+  risk_score?: number;
+  risk_tier?: RiskTier;
+  reasons?: string[];
+  is_new_payee?: boolean;
+  context?: RiskScoreContext;
 }
 
 export interface TaintedNodeUpdate {
@@ -93,7 +98,9 @@ export interface GraphSnapshotNode {
   branch_ifsc?: string;
   masked_branch_ifsc?: string;
   risk_tier: RiskTier;
+  risk_score?: number;
   taint_score: number;
+  reason_codes?: string[];
   trust_shield?: number;
   hops_to_flagged: number | null;
   passthrough_ratio_15m: number;
@@ -147,7 +154,9 @@ export interface GraphSnapshotEdge {
   amount: number;
   hop?: number | null;
   risk_tier?: RiskTier;
+  risk_score?: number;
   taint_score?: number;
+  reasons?: string[];
   is_fraud?: boolean;
   timestamp?: string | null;
   /** "HELD" = stopped because the sender is holding money from a live mule ring. */
