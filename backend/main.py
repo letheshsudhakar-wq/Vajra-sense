@@ -1671,6 +1671,7 @@ async def _record_cascade_hop(
     cascade_taint_override: Optional[float] = None,
     repeat_payee: bool = False,
     spending_free: bool = False,
+    pending_events: Optional[list[tuple[str, dict[str, Any]]]] = None,
 ) -> tuple[float, float, list[TaintedNodeUpdate], Optional[dict[str, Any]]]:
     """Persist one transaction hop in Redis, propagate taint, and publish a tx_ingested SSE frame."""
     now_iso = datetime.fromtimestamp(event_ts, tz=timezone.utc).isoformat()
@@ -1777,31 +1778,31 @@ async def _record_cascade_hop(
     }
     await r.hset(_tx_key(tx_id), mapping=tx_record)
 
-    await broadcaster.publish(
-        "tx_ingested",
-        {
-            "tx_id": tx_id,
-            "src_pprt": src,
-            "dst_pprt": dst,
-            "sender": src,
-            "receiver": dst,
-            "sender_label": sender_label,
-            "receiver_label": receiver_label,
-            "amount": amount,
-            "hop": hop,
-            "src_layer": src_layer,
-            "dst_layer": dst_layer,
-            "risk_tier": risk_tier,
-            "taint_score": taint_rounded,
-            "timestamp": now_iso,
-            "is_fraud": is_fraud,
-            "sender_taint": round(sender_taint, 6),
-            "receiver_taint": round(receiver_taint, 6),
-            "propagated_nodes": [u.model_dump() for u in propagated_nodes],
-            "live_ring": (ring or {}).get("ring_id") if ring and ring.get("status") != "forming" else None,
-        },
-        redis_client=r,
-    )
+    tx_event_payload = {
+        "tx_id": tx_id,
+        "src_pprt": src,
+        "dst_pprt": dst,
+        "sender": src,
+        "receiver": dst,
+        "sender_label": sender_label,
+        "receiver_label": receiver_label,
+        "amount": amount,
+        "hop": hop,
+        "src_layer": src_layer,
+        "dst_layer": dst_layer,
+        "risk_tier": risk_tier,
+        "taint_score": taint_rounded,
+        "timestamp": now_iso,
+        "is_fraud": is_fraud,
+        "sender_taint": round(sender_taint, 6),
+        "receiver_taint": round(receiver_taint, 6),
+        "propagated_nodes": [u.model_dump() for u in propagated_nodes],
+        "live_ring": (ring or {}).get("ring_id") if ring and ring.get("status") != "forming" else None,
+    }
+    if pending_events is not None:
+        pending_events.append(("tx_ingested", tx_event_payload))
+    else:
+        await broadcaster.publish("tx_ingested", tx_event_payload, redis_client=r)
     return sender_taint, receiver_taint, propagated_nodes, ring
 
 
@@ -1912,6 +1913,7 @@ async def tx_ingest(payload: TxIngestRequest) -> TxIngestResponse:
     cascade_cfg = await _is_cascade_enabled(r)
     cascade_active = payload.force_cascade if payload.force_cascade is not None else cascade_cfg
     should_cascade = bool(cascade_active and is_layer1_entry_mule and payload.amount > 0)
+    pending_events: list[tuple[str, dict[str, Any]]] = []
 
     sender_taint, receiver_taint, propagated_nodes, ring = await _record_cascade_hop(
         r,
@@ -1935,6 +1937,7 @@ async def tx_ingest(payload: TxIngestRequest) -> TxIngestResponse:
         tenure_days=payload.tenure_days,
         repeat_payee=repeat_payee,
         spending_free=spending_free,
+        pending_events=pending_events,
     )
 
     cascade_tx_ids: list[str] = [tx_id]
@@ -1965,6 +1968,7 @@ async def tx_ingest(payload: TxIngestRequest) -> TxIngestResponse:
             src_layer=1,
             dst_layer=2,
             cascade_taint_override=hop2_taint,
+            pending_events=pending_events,
         )
         _, d_taint, d_updates, _ = await _record_cascade_hop(
             r,
@@ -1981,6 +1985,7 @@ async def tx_ingest(payload: TxIngestRequest) -> TxIngestResponse:
             src_layer=1,
             dst_layer=2,
             cascade_taint_override=hop2_taint,
+            pending_events=pending_events,
         )
         cascade_tx_ids.extend([f"{tx_id}-H2C", f"{tx_id}-H2D"])
         propagated_nodes.extend(c_updates)
@@ -2005,6 +2010,7 @@ async def tx_ingest(payload: TxIngestRequest) -> TxIngestResponse:
             src_layer=2,
             dst_layer=3,
             cascade_taint_override=hop3_taint,
+            pending_events=pending_events,
         )
         _, _, e2_updates, _ = await _record_cascade_hop(
             r,
@@ -2021,6 +2027,7 @@ async def tx_ingest(payload: TxIngestRequest) -> TxIngestResponse:
             src_layer=2,
             dst_layer=3,
             cascade_taint_override=hop3_taint,
+            pending_events=pending_events,
         )
         cascade_tx_ids.extend([f"{tx_id}-H3C", f"{tx_id}-H3D"])
         propagated_nodes.extend(e1_updates)
@@ -2058,19 +2065,23 @@ async def tx_ingest(payload: TxIngestRequest) -> TxIngestResponse:
             },
         )
         await r.rpush("vajra:dpip:alerts", json.dumps(home_bank_alert_info))
-        await broadcaster.publish(
-            "DPIP_BANK_NOTIFIED",
-            {
-                "alert_id": alert_id,
-                "pprt": kingpin_e_pprt,
-                "bank_id": kingpin_bank,
-                "masked_branch_ifsc": _mask_ifsc(kingpin_ifsc),
-                "reason": f"3-hop mule cascade detected (INR {payload.amount:,.2f} -> L2 {hop2_c_amt:,.0f}/{hop2_d_amt:,.0f} -> L3 {hop3_c_amt + hop3_d_amt:,.0f})",
-                "dpdp_purpose": "Cross-bank APP fraud freeze alert (DPDP Act 2023 Sec. 7)",
-                "timestamp_utc": alert_ts,
-            },
-            redis_client=r,
+        pending_events.append(
+            (
+                "DPIP_BANK_NOTIFIED",
+                {
+                    "alert_id": alert_id,
+                    "pprt": kingpin_e_pprt,
+                    "bank_id": kingpin_bank,
+                    "masked_branch_ifsc": _mask_ifsc(kingpin_ifsc),
+                    "reason": f"3-hop mule cascade detected (INR {payload.amount:,.2f} -> L2 {hop2_c_amt:,.0f}/{hop2_d_amt:,.0f} -> L3 {hop3_c_amt + hop3_d_amt:,.0f})",
+                    "dpdp_purpose": "Cross-bank APP fraud freeze alert (DPDP Act 2023 Sec. 7)",
+                    "timestamp_utc": alert_ts,
+                },
+            )
         )
+
+    for event_type, event_data in pending_events:
+        await broadcaster.publish(event_type, event_data, redis_client=r)
 
     return TxIngestResponse(
         status="accepted",

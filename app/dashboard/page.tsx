@@ -112,11 +112,11 @@ export default function DashboardPage() {
   const cascadeAnimatingUntilRef = useRef(0);
 
   const hydrateLiveGraph = useCallback(
-    async (options?: { force?: boolean }) => {
+    async (options?: { force?: boolean; reset?: boolean }) => {
       if (!isLiveMode) return;
       if (!options?.force && Date.now() < cascadeAnimatingUntilRef.current) return;
       try {
-      const snapshot = await fetchGraphSnapshot("live", { view: viewMode, hops: 3 });
+      const snapshot = await fetchGraphSnapshot("live", { view: "all", hops: 3 });
       setServerSummary(snapshot.summary ?? null);
       if (typeof snapshot.cascade_enabled === "boolean") {
         setCascadeEnabled(snapshot.cascade_enabled);
@@ -237,10 +237,84 @@ export default function DashboardPage() {
         }
       }
 
-      setGraphNodes(Array.from(nodeMap.values()));
-      setGraphLinks(hydratedLinks);
-      if (hydratedRows.length > 0) {
+      if (options?.reset) {
+        setGraphNodes(Array.from(nodeMap.values()));
+        setGraphLinks(hydratedLinks);
         setTxRows(hydratedRows);
+        return;
+      }
+
+      setGraphNodes((prev) => {
+        const merged = new Map<string, GraphNode>();
+        for (const existing of prev) {
+          merged.set(existing.id, existing);
+        }
+        for (const incoming of nodeMap.values()) {
+          const existing = merged.get(incoming.id);
+          if (!existing) {
+            merged.set(incoming.id, incoming);
+          } else {
+            merged.set(incoming.id, {
+              ...existing,
+              ...incoming,
+              label:
+                incoming.label && !incoming.label.startsWith("pprt_")
+                  ? incoming.label
+                  : existing.label || incoming.label,
+              layer: typeof incoming.layer === "number" ? incoming.layer : existing.layer,
+              riskTier:
+                existing.riskTier === "HIGH" && incoming.riskTier === "LOW"
+                  ? existing.riskTier
+                  : incoming.riskTier,
+              taintScore: Math.max(existing.taintScore ?? 0, incoming.taintScore ?? 0),
+              totalInflow: Math.max(existing.totalInflow ?? 0, incoming.totalInflow ?? 0),
+              totalOutflow: Math.max(existing.totalOutflow ?? 0, incoming.totalOutflow ?? 0),
+              reasonCodes:
+                incoming.reasonCodes.length > 0 ? incoming.reasonCodes : existing.reasonCodes,
+            });
+          }
+        }
+        return Array.from(merged.values());
+      });
+
+      setGraphLinks((prev) => {
+        const linkKey = (l: GraphLink) =>
+          l.txId ? `tx:${l.txId}` : `pair:${l.source}->${l.target}:${l.status ?? "COMPLETED"}`;
+        const merged = new Map<string, GraphLink>();
+        for (const existing of prev) {
+          if (
+            existing.status === "PENDING" &&
+            hydratedLinks.some(
+              (inc) =>
+                inc.source === existing.source &&
+                inc.target === existing.target &&
+                inc.status !== "PENDING"
+            )
+          ) {
+            continue;
+          }
+          merged.set(linkKey(existing), existing);
+        }
+        for (const incoming of hydratedLinks) {
+          if (!incoming.txId) {
+            const hasRealTxForPair = Array.from(merged.values()).some(
+              (l) => l.source === incoming.source && l.target === incoming.target && Boolean(l.txId)
+            );
+            if (hasRealTxForPair) continue;
+          }
+          const k = linkKey(incoming);
+          const existing = merged.get(k);
+          merged.set(k, existing ? { ...existing, ...incoming } : incoming);
+        }
+        return Array.from(merged.values());
+      });
+
+      if (hydratedRows.length > 0) {
+        setTxRows((prev) => {
+          const seenTxIds = new Set(prev.map((r) => r.txId));
+          const additions = hydratedRows.filter((r) => !seenTxIds.has(r.txId));
+          return [...additions, ...prev].slice(0, 200);
+        });
         setMetrics((prev) => ({
           ...prev,
           completedPayments: Math.max(prev.completedPayments, hydratedRows.length),
@@ -249,7 +323,7 @@ export default function DashboardPage() {
     } catch {
       // Keep live SSE stream active even if initial snapshot fails
     }
-  }, [isLiveMode, viewMode]);
+  }, [isLiveMode]);
 
   useEffect(() => {
     if (!isLiveMode) return;
@@ -303,10 +377,13 @@ export default function DashboardPage() {
       cascadeTimersRef.current = [];
       cascadeAnimatingUntilRef.current = 0;
       setLiveRing(null);
+      setTxRows([]);
+      setGraphNodes([]);
+      setGraphLinks([]);
       if (typeof d.cascade_enabled === "boolean") {
         setCascadeEnabled(d.cascade_enabled);
       }
-      void hydrateLiveGraph({ force: true });
+      void hydrateLiveGraph({ force: true, reset: true });
       return;
     }
 
@@ -793,6 +870,8 @@ export default function DashboardPage() {
         setCascadeEnabled(Boolean(res.cascade_enabled));
         setLiveRing(null);
         setTxRows([]);
+        setGraphNodes([]);
+        setGraphLinks([]);
         setMetrics({
           riskChecks: 0,
           highRiskAssessments: 0,
@@ -800,7 +879,7 @@ export default function DashboardPage() {
           cancelledPayments: 0,
           sampleLatencyMs: 0,
         });
-        await hydrateLiveGraph({ force: true });
+        await hydrateLiveGraph({ force: true, reset: true });
       } catch {
         // Keep dashboard interactive if backend is restarting
       } finally {
