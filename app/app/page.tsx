@@ -1,6 +1,8 @@
 "use client";
 
+import { useEffect, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
+import { fetchCascadeMode, setCascadeMode } from "@/lib/api";
 import { PaymentProvider, usePayment } from "@/hooks/usePayment";
 import { useBackendHealth } from "@/hooks/useBackendHealth";
 import { PhoneShell } from "@/components/mobile/PhoneShell";
@@ -25,9 +27,45 @@ import { ProcessingScreen } from "@/components/mobile/ProcessingScreen";
 import { SuccessScreen } from "@/components/mobile/SuccessScreen";
 
 function MobileRouter() {
-  const { session } = usePayment();
-  const { status: healthStatus } = useBackendHealth();
+  const { session, apiMode } = usePayment();
+  const { status: healthStatus, health } = useBackendHealth();
+  const [cascadeEnabled, setCascadeEnabled] = useState(false);
+  const [togglingCascade, setTogglingCascade] = useState(false);
   const screen = session.activeScreen;
+
+  useEffect(() => {
+    if (typeof health?.cascade_enabled === "boolean") {
+      setCascadeEnabled(health.cascade_enabled);
+    }
+  }, [health?.cascade_enabled]);
+
+  useEffect(() => {
+    if (apiMode !== "live") return;
+    let active = true;
+    void fetchCascadeMode("live")
+      .then((res) => {
+        if (active) setCascadeEnabled(Boolean(res.cascade_enabled));
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [apiMode]);
+
+  const handleToggleCascade = async () => {
+    if (togglingCascade) return;
+    const target = !cascadeEnabled;
+    setTogglingCascade(true);
+    setCascadeEnabled(target);
+    try {
+      const res = await setCascadeMode(target, apiMode);
+      setCascadeEnabled(Boolean(res.cascade_enabled));
+    } catch {
+      setCascadeEnabled(!target);
+    } finally {
+      setTogglingCascade(false);
+    }
+  };
 
   const renderScreen = () => {
     switch (screen) {
@@ -78,6 +116,21 @@ function MobileRouter() {
 
   return (
     <PhoneShell darkStatusBar={screen === "SCANNER"}>
+      <div className="px-3 py-1 bg-[#111113] text-[#A1A1AA] text-[10px] flex items-center justify-between border-b border-white/10 shrink-0">
+        <span className="truncate">VajraSense Demo Controls</span>
+        <button
+          type="button"
+          disabled={togglingCascade}
+          onClick={() => void handleToggleCascade()}
+          className={`px-2 py-0.5 rounded-full border text-[10px] font-medium transition-colors cursor-pointer disabled:opacity-50 ${
+            cascadeEnabled
+              ? "bg-[#EF4444]/20 border-[#EF4444]/60 text-[#FCA5A5]"
+              : "bg-[#18181B] border-[#27272A] text-[#A1A1AA]"
+          }`}
+        >
+          Cascade: {cascadeEnabled ? "ON" : "OFF"}
+        </button>
+      </div>
       {healthStatus === "waking" && (
         <div className="px-3 py-1 bg-[#18181B] text-[#FAFAFA] text-[11px] flex items-center justify-center gap-2 border-b border-white/10">
           <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />

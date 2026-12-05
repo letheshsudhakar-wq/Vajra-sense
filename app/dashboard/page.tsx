@@ -2,7 +2,14 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Building2, BrainCircuit, Lock } from "lucide-react";
-import { fetchGraphSnapshot, getApiMode, simulateScenario } from "@/lib/api";
+import {
+  fetchCascadeMode,
+  fetchGraphSnapshot,
+  getApiMode,
+  resetDemoBackend,
+  setCascadeMode,
+  simulateScenario,
+} from "@/lib/api";
 import type { GraphViewMode, GraphViewSummary, LiveRing, ScenarioTier } from "@/types/api";
 import { computeMuleView } from "@/lib/mule-view";
 import { INITIAL_AUDIT_LOGS } from "@/lib/mock-data";
@@ -98,6 +105,9 @@ export default function DashboardPage() {
   const [viewMode, setViewMode] = useState<GraphViewMode>("mule");
   const [serverSummary, setServerSummary] = useState<GraphViewSummary | null>(null);
   const [liveRing, setLiveRing] = useState<LiveRing | null>(null);
+  const [cascadeEnabled, setCascadeEnabled] = useState(false);
+  const [isTogglingCascade, setIsTogglingCascade] = useState(false);
+  const [isResettingDemo, setIsResettingDemo] = useState(false);
   const cascadeTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
   const cascadeAnimatingUntilRef = useRef(0);
 
@@ -106,6 +116,9 @@ export default function DashboardPage() {
     try {
       const snapshot = await fetchGraphSnapshot("live", { view: viewMode, hops: 3 });
       setServerSummary(snapshot.summary ?? null);
+      if (typeof snapshot.cascade_enabled === "boolean") {
+        setCascadeEnabled(snapshot.cascade_enabled);
+      }
       const shortPprt = (p: string) =>
         p.length > 16 ? `${p.slice(0, 10)}...${p.slice(-4)}` : p;
 
@@ -238,6 +251,16 @@ export default function DashboardPage() {
 
   useEffect(() => {
     if (!isLiveMode) return;
+    let active = true;
+    void fetchCascadeMode("live")
+      .then((res) => {
+        if (active && typeof res.cascade_enabled === "boolean") {
+          setCascadeEnabled(res.cascade_enabled);
+        }
+      })
+      .catch(() => {
+        // Ignore transient wake-up errors; hydrateLiveGraph also syncs cascade_enabled
+      });
     const initTimer = setTimeout(() => {
       void hydrateLiveGraph();
     }, 0);
@@ -246,6 +269,7 @@ export default function DashboardPage() {
       void hydrateLiveGraph();
     }, 4000);
     return () => {
+      active = false;
       clearTimeout(initTimer);
       clearInterval(pollTimer);
       for (const timer of cascadeTimersRef.current) {
@@ -262,6 +286,13 @@ export default function DashboardPage() {
     const shortPprt = (p: string) =>
       p.length > 16 ? `${p.slice(0, 10)}...${p.slice(-4)}` : p;
 
+    if (event.type === "CASCADE_MODE_CHANGED") {
+      if (typeof d.cascade_enabled === "boolean") {
+        setCascadeEnabled(d.cascade_enabled);
+      }
+      return;
+    }
+
     if (event.type === "demo_reset") {
       for (const timer of cascadeTimersRef.current) {
         clearTimeout(timer);
@@ -269,6 +300,9 @@ export default function DashboardPage() {
       cascadeTimersRef.current = [];
       cascadeAnimatingUntilRef.current = 0;
       setLiveRing(null);
+      if (typeof d.cascade_enabled === "boolean") {
+        setCascadeEnabled(d.cascade_enabled);
+      }
       void hydrateLiveGraph();
       return;
     }
@@ -717,7 +751,46 @@ export default function DashboardPage() {
     }
   };
 
-  const handleResetDemo = () => {
+  const handleToggleCascade = async () => {
+    if (isTogglingCascade) return;
+    const target = !cascadeEnabled;
+    setIsTogglingCascade(true);
+    setCascadeEnabled(target);
+    try {
+      const res = await setCascadeMode(target, apiMode);
+      setCascadeEnabled(Boolean(res.cascade_enabled));
+    } catch {
+      setCascadeEnabled(!target);
+    } finally {
+      setIsTogglingCascade(false);
+    }
+  };
+
+  const handleResetDemo = async () => {
+    if (isResettingDemo) return;
+    if (apiMode === "live") {
+      setIsResettingDemo(true);
+      try {
+        const res = await resetDemoBackend("live", { enableCascade: false });
+        setCascadeEnabled(Boolean(res.cascade_enabled));
+        setLiveRing(null);
+        setTxRows([]);
+        setMetrics({
+          riskChecks: 0,
+          highRiskAssessments: 0,
+          completedPayments: 0,
+          cancelledPayments: 0,
+          sampleLatencyMs: 0,
+        });
+        await hydrateLiveGraph();
+      } catch {
+        // Keep dashboard interactive if backend is restarting
+      } finally {
+        setIsResettingDemo(false);
+      }
+      return;
+    }
+    setCascadeEnabled(false);
     setMetrics(INITIAL_METRICS);
     setTxRows(INITIAL_TX_ROWS);
     setGraphNodes(INITIAL_GRAPH_NODES);
@@ -800,6 +873,40 @@ export default function DashboardPage() {
               className="px-2.5 py-1 rounded-md bg-[#18181B] border border-[#FACC15]/40 hover:border-[#FACC15] text-[11px] font-medium text-[#FACC15] transition-colors cursor-pointer disabled:opacity-50"
             >
               Live Mule Ring
+            </button>
+            <button
+              type="button"
+              disabled={isResettingDemo}
+              onClick={() => void handleResetDemo()}
+              className="px-2.5 py-1 rounded-md bg-[#18181B] border border-[#27272A] hover:border-[#A1A1AA] text-[11px] font-medium text-[#FAFAFA] transition-colors cursor-pointer disabled:opacity-50"
+            >
+              {isResettingDemo ? "Resetting..." : "Reset Demo"}
+            </button>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={cascadeEnabled}
+              disabled={isTogglingCascade}
+              onClick={() => void handleToggleCascade()}
+              title="Toggle 3-Layer proportional mule distribution cascade on Layer-1 payments"
+              className={`inline-flex items-center gap-2 px-2.5 py-1 rounded-md border text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-50 ${
+                cascadeEnabled
+                  ? "bg-[#EF4444]/15 border-[#EF4444]/60 text-[#FCA5A5]"
+                  : "bg-[#18181B] border-[#27272A] text-[#A1A1AA] hover:border-[#71717A]"
+              }`}
+            >
+              <span
+                className={`w-6 h-3.5 rounded-full p-0.5 transition-colors flex items-center ${
+                  cascadeEnabled ? "bg-[#EF4444]" : "bg-[#27272A]"
+                }`}
+              >
+                <span
+                  className={`w-2.5 h-2.5 rounded-full bg-white transition-transform ${
+                    cascadeEnabled ? "translate-x-2.5" : "translate-x-0"
+                  }`}
+                />
+              </span>
+              <span>Mule Cascade: {cascadeEnabled ? "ON" : "OFF"}</span>
             </button>
             <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-[#18181B] border border-[#27272A] text-xs text-[#A1A1AA]">
               <Lock className="w-3.5 h-3.5 text-[#71717A]" />

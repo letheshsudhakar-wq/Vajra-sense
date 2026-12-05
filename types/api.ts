@@ -82,6 +82,7 @@ export interface HealthResponse {
   redis?: boolean;
   /** Payees with a mule-model score loaded in Redis. */
   mule_scores?: number;
+  cascade_enabled?: boolean;
 }
 
 export interface GraphSnapshotNode {
@@ -168,6 +169,11 @@ export interface GraphSnapshotResponse {
   nodes: GraphSnapshotNode[];
   edges: GraphSnapshotEdge[];
   summary?: GraphViewSummary;
+  cascade_enabled?: boolean;
+}
+
+export interface CascadeStatusResponse {
+  cascade_enabled: boolean;
 }
 
 export type GraphViewMode = "mule" | "all";

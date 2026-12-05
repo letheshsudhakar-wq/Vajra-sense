@@ -21,7 +21,7 @@ import nacl.bindings
 import numpy as np
 import redis.asyncio as aioredis
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, model_validator
@@ -81,6 +81,7 @@ HUB_MIN_DEGREE = 25           # accounts with more counterparties than this are 
 MAX_TAINT_HOPS = 6
 RECENT_EVENTS_KEY = "vajra:events:recent"
 AUDIT_REVOCATIONS_KEY = "vajra:audit:revocations"
+CASCADE_CONFIG_KEY = "vajra:config:cascade_enabled"
 MAX_RECENT_EVENTS = 100
 
 # ---------------------------------------------------------------------------
@@ -618,6 +619,10 @@ class TxIngestRequest(BaseModel):
         description="Account tenure in days for sleeper-mule regime shift detection.",
     )
     max_hops: int = Field(default=MAX_TAINT_HOPS, ge=1, le=12)
+    force_cascade: Optional[bool] = Field(
+        default=None,
+        description="Optional per-request override for the 3-layer mule distribution cascade.",
+    )
     metadata: dict[str, Any] = Field(default_factory=dict)
 
     @model_validator(mode="after")
@@ -657,11 +662,27 @@ class TxIngestResponse(BaseModel):
     home_bank_alert: Optional[dict[str, Any]] = None
 
 
+class DemoResetRequest(BaseModel):
+    enable_cascade: bool = Field(
+        default=False,
+        description="Whether 3-layer mule distribution cascade is enabled after reset (defaults to False).",
+    )
+
+
 class DemoResetResponse(BaseModel):
     status: str = "ok"
     deleted_keys: int
     seeded_personas: int
+    cascade_enabled: bool = False
     personas: list[dict[str, Any]]
+
+
+class CascadeModeRequest(BaseModel):
+    enabled: bool = Field(..., description="Enable or disable 3-layer mule cascade on Layer-1 ingestions.")
+
+
+class CascadeModeResponse(BaseModel):
+    cascade_enabled: bool
 
 
 class BranchRevokeRequest(BaseModel):
@@ -1017,6 +1038,13 @@ def _in_edges_key(node_id: str) -> str:
 
 def _tx_key(tx_id: str) -> str:
     return f"vajra:tx:{tx_id}"
+
+
+async def _is_cascade_enabled(r: aioredis.Redis) -> bool:
+    try:
+        return (await r.get(CASCADE_CONFIG_KEY)) == "1"
+    except Exception:
+        return False
 
 
 def _derive_oprf_token(identifier: str, scalar: Optional[bytes] = None) -> str:
@@ -1495,12 +1523,19 @@ async def health() -> dict[str, Any]:
         except Exception:
             redis_ok = False
     mule_scores = None
-    if redis_ok:
+    cascade_enabled = False
+    if redis_ok and redis_client is not None:
         try:
             mule_scores = int(await redis_client.hlen(MULE_KEY))
         except Exception:
             mule_scores = None
-    return {"status": "ok" if redis_ok else "degraded", "redis": redis_ok, "mule_scores": mule_scores}
+        cascade_enabled = await _is_cascade_enabled(redis_client)
+    return {
+        "status": "ok" if redis_ok else "degraded",
+        "redis": redis_ok,
+        "mule_scores": mule_scores,
+        "cascade_enabled": cascade_enabled,
+    }
 
 
 @app.post("/v1/oprf/evaluate", response_model=OPRFEvaluateResponse)
@@ -1784,6 +1819,10 @@ async def tx_ingest(payload: TxIngestRequest) -> TxIngestResponse:
             propagated_nodes=[], held=True, ring=ring,
         )
 
+    cascade_cfg = await _is_cascade_enabled(r)
+    cascade_active = payload.force_cascade if payload.force_cascade is not None else cascade_cfg
+    should_cascade = bool(cascade_active and is_layer1_entry_mule and payload.amount > 0)
+
     sender_taint, receiver_taint, propagated_nodes, ring = await _record_cascade_hop(
         r,
         src=src,
@@ -1796,8 +1835,8 @@ async def tx_ingest(payload: TxIngestRequest) -> TxIngestResponse:
         event_ts=event_ts,
         max_hops=payload.max_hops,
         metadata=payload.metadata,
-        src_layer=0 if is_layer1_entry_mule else None,
-        dst_layer=1 if is_layer1_entry_mule else None,
+        src_layer=0 if should_cascade else None,
+        dst_layer=1 if should_cascade else None,
         source_taint=payload.source_taint,
         is_fraud=payload.is_fraud,
         mulehunter_flag=payload.mulehunter_flag,
@@ -1812,7 +1851,7 @@ async def tx_ingest(payload: TxIngestRequest) -> TxIngestResponse:
     dpip_freeze_info: Optional[dict[str, Any]] = None
     home_bank_alert_info: Optional[dict[str, Any]] = None
 
-    if is_layer1_entry_mule and payload.amount > 0:
+    if should_cascade:
         mule_c_pprt = _derive_oprf_token("mule.c@upi")
         mule_d_pprt = _derive_oprf_token("mule.d@upi")
         kingpin_e_pprt = _derive_oprf_token("kingpin.e@upi")
@@ -2653,9 +2692,30 @@ async def branch_audit() -> BranchAuditResponse:
     )
 
 
-@app.post("/v1/demo/reset", response_model=DemoResetResponse)
-async def demo_reset() -> DemoResetResponse:
+@app.get("/v1/demo/cascade", response_model=CascadeModeResponse)
+async def get_demo_cascade() -> CascadeModeResponse:
     r = _require_redis()
+    return CascadeModeResponse(cascade_enabled=await _is_cascade_enabled(r))
+
+
+@app.post("/v1/demo/cascade", response_model=CascadeModeResponse)
+async def set_demo_cascade(payload: CascadeModeRequest) -> CascadeModeResponse:
+    r = _require_redis()
+    await r.set(CASCADE_CONFIG_KEY, "1" if payload.enabled else "0")
+    await broadcaster.publish(
+        "CASCADE_MODE_CHANGED",
+        {"cascade_enabled": payload.enabled},
+        redis_client=r,
+    )
+    return CascadeModeResponse(cascade_enabled=payload.enabled)
+
+
+@app.post("/v1/demo/reset", response_model=DemoResetResponse)
+async def demo_reset(
+    payload: Optional[DemoResetRequest] = Body(default=None),
+) -> DemoResetResponse:
+    r = _require_redis()
+    enable_cascade = bool(payload.enable_cascade) if payload is not None else False
     keys_to_delete: list[str] = []
     async for key in r.scan_iter(match="vajra:*", count=200):
         keys_to_delete.append(key)
@@ -2664,6 +2724,7 @@ async def demo_reset() -> DemoResetResponse:
     if keys_to_delete:
         deleted_count = int(await r.delete(*keys_to_delete))
 
+    await r.set(CASCADE_CONFIG_KEY, "1" if enable_cascade else "0")
     broadcaster._recent.clear()
     personas = await seed_demo_personas(r)
 
@@ -2672,6 +2733,7 @@ async def demo_reset() -> DemoResetResponse:
         {
             "deleted_keys": deleted_count,
             "seeded_personas": len(personas),
+            "cascade_enabled": enable_cascade,
         },
         redis_client=r,
     )
@@ -2680,6 +2742,7 @@ async def demo_reset() -> DemoResetResponse:
         status="ok",
         deleted_keys=deleted_count,
         seeded_personas=len(personas),
+        cascade_enabled=enable_cascade,
         personas=[
             {
                 "name": p["name"],
@@ -3165,10 +3228,13 @@ async def get_graph_snapshot(
                         }
                     )
 
+    cascade_enabled = await _is_cascade_enabled(r)
     edges.sort(key=lambda e: e.get("timestamp") or "", reverse=True)
     if view == "all":
-        return {"nodes": nodes, "edges": edges[:limit]}
-    return _mule_view(nodes, edges, hops=hops, limit=limit)
+        return {"nodes": nodes, "edges": edges[:limit], "cascade_enabled": cascade_enabled}
+    mule_payload = _mule_view(nodes, edges, hops=hops, limit=limit)
+    mule_payload["cascade_enabled"] = cascade_enabled
+    return mule_payload
 
 
 def _mule_view(nodes: list[dict[str, Any]], edges: list[dict[str, Any]], hops: int, limit: int) -> dict[str, Any]:

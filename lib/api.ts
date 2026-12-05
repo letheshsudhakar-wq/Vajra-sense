@@ -1,6 +1,7 @@
 import type {
   ApiErrorDetail,
   ApiMode,
+  CascadeStatusResponse,
   DpipNotifyBankRequest,
   DpipNotifyBankResponse,
   GraphSnapshotResponse,
@@ -171,6 +172,77 @@ export async function simulateScenario(
     tx_ids: [`TX-MOCK-${Date.now().toString().slice(-6)}`],
     ...mockMap[resolvedTier],
   };
+}
+
+/**
+ * Reads the persisted 3-layer mule cascade toggle from GET /v1/demo/cascade.
+ */
+export async function fetchCascadeMode(
+  mode: ApiMode = getApiMode(),
+  options?: { timeoutMs?: number; signal?: AbortSignal }
+): Promise<CascadeStatusResponse> {
+  if (mode !== "live") {
+    return { cascade_enabled: false };
+  }
+  const baseUrl = getApiBaseUrl();
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const onExternalAbort = () => controller.abort();
+  options?.signal?.addEventListener("abort", onExternalAbort, { once: true });
+
+  try {
+    const res = await fetch(`${baseUrl}/v1/demo/cascade`, {
+      method: "GET",
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      throw new ApiRequestError({
+        message: `Backend returned HTTP ${res.status} on /v1/demo/cascade`,
+        status: res.status,
+        endpoint: "/v1/demo/cascade",
+      });
+    }
+    return (await res.json()) as CascadeStatusResponse;
+  } finally {
+    clearTimeout(timer);
+    options?.signal?.removeEventListener("abort", onExternalAbort);
+  }
+}
+
+/**
+ * Sets the persisted 3-layer mule cascade flag via POST /v1/demo/cascade.
+ */
+export async function setCascadeMode(
+  enabled: boolean,
+  mode: ApiMode = getApiMode(),
+  options?: { timeoutMs?: number; signal?: AbortSignal }
+): Promise<CascadeStatusResponse> {
+  if (mode !== "live") {
+    return { cascade_enabled: enabled };
+  }
+  return postJson<{ enabled: boolean }, CascadeStatusResponse>(
+    "/v1/demo/cascade",
+    { enabled },
+    options
+  );
+}
+
+/**
+ * Triggers POST /v1/demo/reset on the backend.
+ */
+export async function resetDemoBackend(
+  mode: ApiMode = getApiMode(),
+  options?: { enableCascade?: boolean; timeoutMs?: number; signal?: AbortSignal }
+): Promise<{ status: string; cascade_enabled?: boolean }> {
+  if (mode !== "live") {
+    return { status: "ok", cascade_enabled: Boolean(options?.enableCascade) };
+  }
+  return postJson<{ enable_cascade: boolean }, { status: string; cascade_enabled?: boolean }>(
+    "/v1/demo/reset",
+    { enable_cascade: Boolean(options?.enableCascade) },
+    options
+  );
 }
 
 export class ApiRequestError extends Error {
