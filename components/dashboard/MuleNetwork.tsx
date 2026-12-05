@@ -314,6 +314,8 @@ export function MuleNetwork({
     }
   }, [graphData, isDemoTopology]);
 
+  const hasInitialFitRef = useRef(false);
+
   const fitGraph = useCallback(() => {
     if (!fgRef.current) return;
     fgRef.current.zoomToFit(320, 52);
@@ -323,18 +325,19 @@ export function MuleNetwork({
     const updateSize = () => {
       if (containerRef.current) {
         setWidth(Math.max(280, containerRef.current.clientWidth));
-        setTimeout(() => fitGraph(), 80);
       }
     };
     updateSize();
     window.addEventListener("resize", updateSize);
     return () => window.removeEventListener("resize", updateSize);
-  }, [fitGraph]);
+  }, []);
 
   useEffect(() => {
+    if (nodes.length === 0 || hasInitialFitRef.current) return;
+    hasInitialFitRef.current = true;
     const timer = setTimeout(() => fitGraph(), 120);
     return () => clearTimeout(timer);
-  }, [graphData, fitGraph]);
+  }, [nodes.length, fitGraph]);
 
   const getNodeColor = (tier: RiskTier) => {
     if (tier === "HIGH") return "#EF4444";
