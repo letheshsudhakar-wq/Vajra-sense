@@ -98,6 +98,18 @@ export interface GraphSnapshotNode {
   outflow_15m?: number;
   tx_count?: number;
   last_seen?: string | null;
+  /** Mule model (RBIH data) tier for this PPRT, or null if the model has no score for it. */
+  model_tier?: RiskTier | null;
+  model_probability?: number | null;
+  known_mule?: boolean;
+  /** Live mule ring this account belongs to (money relayed through it in the last 30 min). */
+  live_ring?: string | null;
+  /** Debits held: the account holds money from a live mule ring. */
+  held?: boolean;
+  /** view=mule only: 0 = risky seed, 1-3 = steps from a seed. */
+  layer?: number;
+  is_hub?: boolean;
+  hidden_neighbours?: number;
 }
 
 export interface DpipNotifyBankRequest {
@@ -132,14 +144,46 @@ export interface GraphSnapshotEdge {
   taint_score?: number;
   is_fraud?: boolean;
   timestamp?: string | null;
+  /** "HELD" = stopped because the sender is holding money from a live mule ring. */
+  status?: "COMPLETED" | "HELD";
+  live_ring?: string | null;
+}
+
+export interface GraphViewSummary {
+  view: "mule";
+  hops: number;
+  seeds: number;
+  shown_nodes: number;
+  hidden_nodes: number;
+  shown_edges: number;
+  hidden_edges: number;
 }
 
 export interface GraphSnapshotResponse {
   nodes: GraphSnapshotNode[];
   edges: GraphSnapshotEdge[];
+  summary?: GraphViewSummary;
 }
 
-export type ScenarioTier = "LOW" | "MEDIUM" | "HIGH" | "RANDOM";
+export type GraphViewMode = "mule" | "all";
+
+/** A mule ring caught while the money is still moving (SSE live_ring_detected / payment_held). */
+export interface LiveRing {
+  ring_id: string;
+  status: "forming" | "alerted" | "held";
+  nodes: { pprt: string; label: string; bank_id?: string | null; held: boolean }[];
+  edges: { src: string; dst: string; amount: number; tx_id?: string | null }[];
+  relays: number;
+  started_at?: string | null;
+  elapsed_s: number;
+  amount_in: number;
+  amount_held: number;
+  amount_blocked: number;
+  holder?: string | null;
+  trigger?: string | null;
+}
+
+export type ScenarioTier = "LOW" | "MEDIUM" | "HIGH" | "RANDOM" | "LIVE_RING";
 
 export interface SimulateScenarioRequest {
   tier: ScenarioTier;
@@ -148,7 +192,7 @@ export interface SimulateScenarioRequest {
 export interface SimulateScenarioResponse {
   status: string;
   requested_tier: string;
-  actual_tier: "LOW" | "MEDIUM" | "HIGH";
+  actual_tier: "LOW" | "MEDIUM" | "HIGH" | "LIVE_RING";
   payee_pprt: string;
   risk_score: number;
   risk_tier: RiskTier;

@@ -1,9 +1,10 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Building2, BrainCircuit, Lock } from "lucide-react";
 import { fetchGraphSnapshot, getApiMode, simulateScenario } from "@/lib/api";
-import type { ScenarioTier } from "@/types/api";
+import type { GraphViewMode, GraphViewSummary, LiveRing, ScenarioTier } from "@/types/api";
+import { computeMuleView } from "@/lib/mule-view";
 import { INITIAL_AUDIT_LOGS } from "@/lib/mock-data";
 import { explainReasonCodes } from "@/lib/explainability";
 import { computeLatencyStats } from "@/lib/telemetry";
@@ -93,11 +94,16 @@ export default function DashboardPage() {
   const [graphLinks, setGraphLinks] = useState<GraphLink[]>(isLiveMode ? [] : INITIAL_GRAPH_LINKS);
   const [highlightStep, setHighlightStep] = useState<number | null>(null);
   const [isSimulatingChain, setIsSimulatingChain] = useState(false);
+  // Mule layers by default: thousands of innocent payments would bury the ring.
+  const [viewMode, setViewMode] = useState<GraphViewMode>("mule");
+  const [serverSummary, setServerSummary] = useState<GraphViewSummary | null>(null);
+  const [liveRing, setLiveRing] = useState<LiveRing | null>(null);
 
   const hydrateLiveGraph = useCallback(async () => {
     if (!isLiveMode) return;
     try {
-      const snapshot = await fetchGraphSnapshot("live");
+      const snapshot = await fetchGraphSnapshot("live", { view: viewMode, hops: 2 });
+      setServerSummary(snapshot.summary ?? null);
       const shortPprt = (p: string) =>
         p.length > 16 ? `${p.slice(0, 10)}...${p.slice(-4)}` : p;
 
@@ -123,6 +129,13 @@ export default function DashboardPage() {
           reasonCodes: [],
           lastUpdated: n.last_seen ?? null,
           val: tier === "HIGH" ? 11 : tier === "MEDIUM" ? 9 : 7,
+          modelTier: n.model_tier ?? null,
+          modelProbability: n.model_probability ?? null,
+          knownMule: Boolean(n.known_mule),
+          liveRing: n.live_ring ?? null,
+          held: Boolean(n.held),
+          isHub: n.is_hub,
+          hiddenNeighbours: n.hidden_neighbours,
         };
       });
 
@@ -169,13 +182,14 @@ export default function DashboardPage() {
         }
         const edgeTier = e.risk_tier ?? nodeMap.get(dst)?.riskTier ?? "LOW";
         const edgeTaint = e.taint_score ?? nodeMap.get(dst)?.taintScore ?? 0;
+        const isHeld = e.status === "HELD";
         hydratedLinks.push({
           source: src,
           target: dst,
           amount: e.amount ?? 0,
-          hopLabel: e.tx_id ? "Settled" : "Edge",
+          hopLabel: isHeld ? "Held (stopped)" : e.tx_id ? "Settled" : "Edge",
           isMuleEdge: edgeTier === "HIGH" || edgeTaint >= 0.75 || Boolean(e.is_fraud),
-          status: "COMPLETED",
+          status: isHeld ? "HELD" : "COMPLETED",
         });
         if (e.tx_id) {
           hydratedRows.push({
@@ -207,7 +221,7 @@ export default function DashboardPage() {
     } catch {
       // Keep live SSE stream active even if initial snapshot fails
     }
-  }, [isLiveMode]);
+  }, [isLiveMode, viewMode]);
 
   useEffect(() => {
     if (!isLiveMode) return;
@@ -231,6 +245,41 @@ export default function DashboardPage() {
       p.length > 16 ? `${p.slice(0, 10)}...${p.slice(-4)}` : p;
 
     if (event.type === "demo_reset") {
+      setLiveRing(null);
+      void hydrateLiveGraph();
+      return;
+    }
+
+    // A mule ring caught while the money is still moving: show it, mark the accounts, refresh.
+    if (
+      event.type === "live_ring_detected" ||
+      event.type === "live_ring_extended" ||
+      event.type === "payment_held"
+    ) {
+      const ring = (event.type === "payment_held" ? d.ring : d) as unknown as LiveRing | null;
+      if (ring && typeof ring === "object" && Array.isArray(ring.nodes)) {
+        setLiveRing(ring);
+        const members = new Map(ring.nodes.map((n) => [n.pprt, n]));
+        setGraphNodes((prev) =>
+          prev.map((n) => {
+            const m = members.get(n.id);
+            return m
+              ? { ...n, liveRing: ring.ring_id, held: Boolean(m.held) }
+              : n;
+          })
+        );
+      }
+      if (event.type === "payment_held") {
+        const src = typeof d.src_pprt === "string" ? d.src_pprt : "";
+        const dst = typeof d.dst_pprt === "string" ? d.dst_pprt : "";
+        const amount = typeof d.amount === "number" ? d.amount : 0;
+        if (src && dst) {
+          setGraphLinks((prev) => [
+            ...prev,
+            { source: src, target: dst, amount, hopLabel: "Held (stopped)", isMuleEdge: true, status: "HELD" },
+          ]);
+        }
+      }
       void hydrateLiveGraph();
       return;
     }
@@ -423,6 +472,20 @@ export default function DashboardPage() {
     handleSseEvent
   );
 
+  // Mule layers: risky accounts and 1-2 payments around them; everything else folded into counts.
+  const muleView = useMemo(
+    () => (viewMode === "mule" ? computeMuleView(graphNodes, graphLinks, 2) : null),
+    [viewMode, graphNodes, graphLinks]
+  );
+  const muleSummary = useMemo(() => {
+    if (!muleView) return null;
+    return {
+      ...muleView.summary,
+      hiddenNodes: Math.max(muleView.summary.hiddenNodes, serverSummary?.hidden_nodes ?? 0),
+      hiddenLinks: Math.max(muleView.summary.hiddenLinks, serverSummary?.hidden_edges ?? 0),
+    };
+  }, [muleView, serverSummary]);
+
   const appUrl =
     typeof window !== "undefined"
       ? `${window.location.origin}/judge`
@@ -602,6 +665,7 @@ export default function DashboardPage() {
     setGraphLinks(INITIAL_GRAPH_LINKS);
     setLogs(INITIAL_AUDIT_LOGS);
     setHighlightStep(null);
+    setLiveRing(null);
   };
 
   const showAll = section === "overview";
@@ -665,6 +729,19 @@ export default function DashboardPage() {
             >
               Simulate Random Case
             </button>
+            <button
+              type="button"
+              disabled={isSimulatingScenario || !isLiveMode}
+              onClick={() => {
+                setLiveRing(null);
+                setViewMode("mule");
+                void handleSimulateScenario("LIVE_RING");
+              }}
+              title={isLiveMode ? "A scam chain unfolds among normal payments; watch it get caught" : "Needs the live backend"}
+              className="px-2.5 py-1 rounded-md bg-[#18181B] border border-[#FACC15]/40 hover:border-[#FACC15] text-[11px] font-medium text-[#FACC15] transition-colors cursor-pointer disabled:opacity-50"
+            >
+              Live Mule Ring
+            </button>
             <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-[#18181B] border border-[#27272A] text-xs text-[#A1A1AA]">
               <Lock className="w-3.5 h-3.5 text-[#71717A]" />
               Pseudonymous Risk Processing
@@ -678,9 +755,14 @@ export default function DashboardPage() {
 
         {(showAll || section === "network") && (
           <MuleNetwork
-            nodes={graphNodes}
-            links={graphLinks}
+            nodes={muleView ? muleView.nodes : graphNodes}
+            links={muleView ? muleView.links : graphLinks}
             activeHighlightStep={highlightStep}
+            viewMode={viewMode}
+            onViewModeChange={setViewMode}
+            summary={muleSummary}
+            allNodes={graphNodes}
+            liveRing={liveRing}
           />
         )}
 

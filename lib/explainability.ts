@@ -113,6 +113,12 @@ const REASON_DICTIONARY: Record<
     commandCentreText:
       "Mule model LOW tier for this payee's account.",
   },
+  LIVE_MULE_RING: {
+    customerText:
+      "This account is passing on money it received minutes ago in a chain that matches a scam in progress. Payments to it are on hold.",
+    commandCentreText:
+      "Live relay chain: received funds forwarded onward within 30 minutes (2+ relays, or 1 relay from a reported fraud or HIGH account). Holder's outgoing payments are held.",
+  },
   PAYEE_NAME_LISTING_MISMATCH: {
     customerText:
       "Payee name does not match the QR code or listing.",

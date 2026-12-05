@@ -29,7 +29,7 @@ export interface RiskAssessment {
 export interface AuditLogEntry {
   id: string;
   timestamp: string;
-  eventType: "OPRF_EVAL" | "RISK_SCORE" | "TX_INGEST" | "TAINT_PROPAGATE" | "SSE_CONNECT";
+  eventType: "OPRF_EVAL" | "RISK_SCORE" | "TX_INGEST" | "TAINT_PROPAGATE" | "SSE_CONNECT" | "LIVE_RING" | "PAYMENT_HELD";
   pprtSnippet: string;
   detail: string;
   latencyMs?: number;

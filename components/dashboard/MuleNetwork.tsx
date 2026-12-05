@@ -2,11 +2,12 @@
 
 import dynamic from "next/dynamic";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ZoomIn, ZoomOut, Maximize2, RotateCcw, ShieldAlert, CheckCircle2 } from "lucide-react";
+import { ZoomIn, ZoomOut, Maximize2, RotateCcw, ShieldAlert, CheckCircle2, Lock } from "lucide-react";
 import { getApiMode, notifyHomeBank } from "@/lib/api";
 import { formatInr } from "@/lib/utils";
+import { computeFlowColumns, type MuleViewSummary } from "@/lib/mule-view";
 import { PprtDirectorySearch } from "./PprtDirectorySearch";
-import type { RiskTier } from "@/types/api";
+import type { GraphViewMode, LiveRing, RiskTier } from "@/types/api";
 
 const ForceGraph2D = dynamic(() => import("react-force-graph-2d"), {
   ssr: false,
@@ -38,6 +39,16 @@ export interface GraphNode {
   totalTransferred?: number;
   lastUpdated?: string | null;
   val: number;
+  /** Mule model (RBIH data) tier and calibrated probability, when the model knows this PPRT. */
+  modelTier?: RiskTier | null;
+  modelProbability?: number | null;
+  knownMule?: boolean;
+  liveRing?: string | null;
+  held?: boolean;
+  /** Mule view: 0 = risky seed, 1+ = steps from a seed. */
+  layer?: number;
+  isHub?: boolean;
+  hiddenNeighbours?: number;
 }
 
 export interface GraphLink {
@@ -46,7 +57,7 @@ export interface GraphLink {
   amount: number;
   hopLabel: string;
   isMuleEdge: boolean;
-  status?: "PENDING" | "COMPLETED" | "CANCELLED" | "FAILED";
+  status?: "PENDING" | "COMPLETED" | "CANCELLED" | "FAILED" | "HELD";
 }
 
 export const INITIAL_GRAPH_NODES: GraphNode[] = [
@@ -225,10 +236,22 @@ export function MuleNetwork({
   nodes,
   links,
   activeHighlightStep,
+  viewMode = "all",
+  onViewModeChange,
+  summary = null,
+  allNodes,
+  liveRing = null,
 }: {
   nodes: GraphNode[];
   links: GraphLink[];
   activeHighlightStep: number | null;
+  /** "mule" = only risky accounts and their neighbourhood (nodes/links are already filtered). */
+  viewMode?: GraphViewMode;
+  onViewModeChange?: (mode: GraphViewMode) => void;
+  summary?: MuleViewSummary | null;
+  /** Every node, for search when the mule view hides some. */
+  allNodes?: GraphNode[];
+  liveRing?: LiveRing | null;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const fgRef = useRef<ForceGraphRef>(null);
@@ -264,22 +287,25 @@ export function MuleNetwork({
       };
     }
 
-    // Group non-demo nodes into Hop 0..3 columns (left -> right) with circular/vertical spread
+    // Columns follow the money left -> right in the mule view; otherwise Hop 0..3 columns.
+    const flowColumns = viewMode === "mule" ? computeFlowColumns(nodes, links) : null;
+    const columnOf = (node: GraphNode) => flowColumns?.get(node.id) ?? getHopLayer(node, links);
     const layerBuckets = new Map<number, GraphNode[]>();
     for (const node of nodes) {
-      const layer = getHopLayer(node, links);
+      const layer = columnOf(node);
       const bucket = layerBuckets.get(layer) ?? [];
       bucket.push(node);
       layerBuckets.set(layer, bucket);
     }
 
-    const layerAnchorsX = [-240, -80, 80, 240];
+    const columnCount = Math.max(4, ...Array.from(layerBuckets.keys()).map((k) => k + 1));
+    const columnGap = columnCount > 4 ? 150 : 160;
     const positionedNodes = nodes.map((n) => {
-      const layer = getHopLayer(n, links);
+      const layer = columnOf(n);
       const bucket = layerBuckets.get(layer) ?? [n];
       const idx = Math.max(0, bucket.findIndex((item) => item.id === n.id));
       const count = bucket.length;
-      const baseX = layerAnchorsX[layer] ?? 0;
+      const baseX = (layer - (columnCount - 1) / 2) * columnGap;
       const verticalSpread = 115;
       const y = (idx - (count - 1) / 2) * verticalSpread;
       const arcAngle = count > 1 ? ((idx / (count - 1)) - 0.5) * Math.PI * 0.65 : 0;
@@ -291,7 +317,7 @@ export function MuleNetwork({
       nodes: positionedNodes,
       links: links.map((l) => ({ ...l })),
     };
-  }, [nodes, links, isDemoTopology]);
+  }, [nodes, links, isDemoTopology, viewMode]);
 
   useEffect(() => {
     const configureForces = () => {
@@ -385,9 +411,28 @@ export function MuleNetwork({
               Live Transaction &amp; Mule Network
             </h3>
             <p className="text-xs text-[#A1A1AA]">
-              Real-time payment relationships and cross-bank fraud intelligence
+              {viewMode === "mule" && summary
+                ? `Showing ${summary.shownNodes} account${summary.shownNodes === 1 ? "" : "s"} in or near mule rings · ${summary.hiddenNodes.toLocaleString("en-IN")} low-risk account${summary.hiddenNodes === 1 ? "" : "s"} hidden`
+                : "Real-time payment relationships and cross-bank fraud intelligence"}
             </p>
           </div>
+          {onViewModeChange && (
+            <div className="inline-flex rounded-lg border border-[#27272A] bg-[#09090B] p-0.5 text-[11px]" role="group" aria-label="Graph view">
+              {(["mule", "all"] as const).map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => onViewModeChange(mode)}
+                  aria-pressed={viewMode === mode}
+                  className={`px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer ${
+                    viewMode === mode ? "bg-[#27272A] text-[#FAFAFA]" : "text-[#A1A1AA] hover:text-[#FAFAFA]"
+                  }`}
+                >
+                  {mode === "mule" ? "Mule layers" : "All activity"}
+                </button>
+              ))}
+            </div>
+          )}
           <div className="flex items-center gap-3 text-[11px]">
             <span className="inline-flex items-center gap-1 text-[#22C55E]">
               <span className="w-2 h-2 rounded-full bg-[#22C55E]" /> Low
@@ -452,7 +497,23 @@ export function MuleNetwork({
             </button>
           </div>
 
-          {nodes.length === 0 ? (
+          {nodes.length === 0 && viewMode === "mule" && (summary?.hiddenNodes ?? 0) > 0 ? (
+            <div className="h-[380px] flex flex-col items-center justify-center text-center px-6 space-y-1.5">
+              <p className="text-sm font-medium text-[#FAFAFA]">No mule rings detected right now</p>
+              <p className="text-xs text-[#71717A] max-w-[320px]">
+                {summary?.hiddenNodes.toLocaleString("en-IN")} low-risk accounts are hidden.
+              </p>
+              {onViewModeChange && (
+                <button
+                  type="button"
+                  onClick={() => onViewModeChange("all")}
+                  className="mt-1 text-xs text-[#00D4AA] hover:underline cursor-pointer"
+                >
+                  Show all activity
+                </button>
+              )}
+            </div>
+          ) : nodes.length === 0 ? (
             <div className="h-[380px] flex flex-col items-center justify-center text-center px-6 space-y-1.5">
               <p className="text-sm font-medium text-[#FAFAFA]">
                 Waiting for transaction activity
@@ -474,16 +535,19 @@ export function MuleNetwork({
             nodeRelSize={14}
             linkDirectionalArrowLength={6}
             linkDirectionalArrowRelPos={0.86}
-            linkDirectionalParticles={2}
+            linkDirectionalParticles={(link) => ((link as GraphLink).status === "HELD" ? 0 : 2)}
+            linkLineDash={(link) => ((link as GraphLink).status === "HELD" ? [5, 4] : null)}
             linkDirectionalParticleWidth={2.5}
             linkDirectionalParticleColor={(link) =>
               (link as GraphLink).isMuleEdge ? "#FF4757" : "#00D4AA"
             }
             linkWidth={(link) => ((link as GraphLink).isMuleEdge ? 2.2 : 1.4)}
             linkColor={(link) =>
-              (link as GraphLink).isMuleEdge
-                ? "rgba(255, 71, 87, 0.65)"
-                : "rgba(0, 212, 170, 0.45)"
+              (link as GraphLink).status === "HELD"
+                ? "rgba(250, 204, 21, 0.8)"
+                : (link as GraphLink).isMuleEdge
+                  ? "rgba(255, 71, 87, 0.65)"
+                  : "rgba(0, 212, 170, 0.45)"
             }
             linkCanvasObjectMode={() => "after"}
             linkCanvasObject={(linkObj, ctx) => {
@@ -492,6 +556,7 @@ export function MuleNetwork({
                 target: { x?: number; y?: number };
                 amount?: number;
                 isMuleEdge?: boolean;
+                status?: string;
               };
               if (
                 typeof link.source?.x !== "number" ||
@@ -504,7 +569,8 @@ export function MuleNetwork({
               }
               const midX = (link.source.x + link.target.x) / 2;
               const midY = (link.source.y + link.target.y) / 2 - 9;
-              const text = `₹${formatInr(link.amount)}`;
+              const held = link.status === "HELD";
+              const text = `${held ? "HELD " : ""}₹${formatInr(link.amount)}`;
 
               ctx.save();
               ctx.font = "600 9px sans-serif";
@@ -513,7 +579,7 @@ export function MuleNetwork({
               ctx.fillRect(midX - textW / 2 - 4, midY - 7, textW + 8, 13);
               ctx.textAlign = "center";
               ctx.textBaseline = "middle";
-              ctx.fillStyle = link.isMuleEdge ? "#FCA5A5" : "#6EE7B7";
+              ctx.fillStyle = held ? "#FACC15" : link.isMuleEdge ? "#FCA5A5" : "#6EE7B7";
               ctx.fillText(text, midX, midY);
               ctx.restore();
             }}
@@ -529,14 +595,25 @@ export function MuleNetwork({
               const hopText =
                 demoMeta?.hopText ??
                 (node.hopsToFlagged !== null ? `Hop ${node.hopsToFlagged}` : "Node");
+              const hasPersona = Boolean(node.label) && !node.label.startsWith("pprt_");
               const compactPprt =
-                demoMeta
-                  ? node.label
+                demoMeta || hasPersona
+                  ? node.label.length > 22
+                    ? `${node.label.slice(0, 21)}…`
+                    : node.label
                   : node.id.length > 10
                   ? `${node.id.slice(0, 4)}...${node.id.slice(-4)}`
                   : node.id;
               const compactTier = node.riskTier === "MEDIUM" ? "MED" : node.riskTier;
-              const badgeText = demoMeta ? hopText : `${compactTier} · ${hopText}`;
+              const badgeText = demoMeta
+                ? hopText
+                : node.isHub
+                  ? "hub"
+                  : node.knownMule
+                    ? `${compactTier} · bank-flagged`
+                    : node.liveRing
+                      ? `${compactTier} · live ring`
+                      : `${compactTier} · ${hopText}`;
 
               ctx.save();
 
@@ -544,17 +621,50 @@ export function MuleNetwork({
               ctx.shadowColor = color;
               ctx.shadowBlur = isSelected ? 16 : 8;
 
-              // Node circle fill
+              // Node shape: hubs (merchants) are squares, accounts are circles
               ctx.beginPath();
-              ctx.arc(x, y, radius, 0, 2 * Math.PI, false);
+              if (node.isHub) {
+                ctx.rect(x - radius * 0.85, y - radius * 0.85, radius * 1.7, radius * 1.7);
+              } else {
+                ctx.arc(x, y, radius, 0, 2 * Math.PI, false);
+              }
               ctx.fillStyle = "#111C2E";
               ctx.fill();
 
               // Risk-colored border
               ctx.shadowBlur = 0;
-              ctx.lineWidth = 2.2;
-              ctx.strokeStyle = color;
+              ctx.lineWidth = node.knownMule ? 4 : 2.2;
+              ctx.strokeStyle = node.isHub ? "#71717A" : color;
               ctx.stroke();
+
+              // Held account: amber dashed ring
+              if (node.held) {
+                ctx.beginPath();
+                ctx.setLineDash([3, 3]);
+                ctx.arc(x, y, radius + 8, 0, 2 * Math.PI, false);
+                ctx.lineWidth = 2;
+                ctx.strokeStyle = "#FACC15";
+                ctx.stroke();
+                ctx.setLineDash([]);
+                ctx.font = "700 8px sans-serif";
+                ctx.textAlign = "center";
+                ctx.textBaseline = "bottom";
+                ctx.fillStyle = "#FACC15";
+                ctx.fillText("ON HOLD", x, y - radius - 10);
+              }
+
+              // Folded-away counterparties
+              if ((node.hiddenNeighbours ?? 0) > 0) {
+                const t = `+${node.hiddenNeighbours}`;
+                ctx.font = "700 8px sans-serif";
+                const w = ctx.measureText(t).width + 6;
+                ctx.fillStyle = "#27272A";
+                ctx.fillRect(x + radius - 2, y - radius - 2, w, 11);
+                ctx.fillStyle = "#D4D4D8";
+                ctx.textAlign = "left";
+                ctx.textBaseline = "top";
+                ctx.fillText(t, x + radius + 1, y - radius - 0.5);
+              }
 
               // Selected outer ring
               if (isSelected) {
@@ -567,6 +677,8 @@ export function MuleNetwork({
 
               // Short identifier inside node
               ctx.font = "700 11px sans-serif";
+              ctx.textAlign = "center";
+              ctx.textBaseline = "middle";
               ctx.textAlign = "center";
               ctx.textBaseline = "middle";
               ctx.fillStyle = "#F8FAFC";
@@ -595,6 +707,24 @@ export function MuleNetwork({
           />
           )}
 
+          {liveRing && (
+            <div className="absolute top-3 left-3 right-36 z-10 px-3 py-2 rounded-lg bg-[#422006]/90 border border-[#FACC15]/50 text-[11px] text-[#FDE68A] space-y-0.5">
+              <div className="flex items-center gap-1.5 font-semibold text-[#FACC15]">
+                <Lock className="w-3.5 h-3.5" />
+                <span>Live mule ring stopped</span>
+                <span className="font-normal text-[#FDE68A]/80">· {liveRing.trigger}</span>
+              </div>
+              <div className="truncate">
+                {liveRing.nodes.map((n) => n.label + (n.held ? " (on hold)" : "")).join(" → ")}
+              </div>
+              <div>
+                ₹{formatInr(liveRing.amount_held)} held at the last account
+                {liveRing.amount_blocked > 0 ? ` · ₹${formatInr(liveRing.amount_blocked)} in cash-out attempts stopped` : ""}
+                {` · ${Math.max(1, Math.round(liveRing.elapsed_s))}s after the first payment`}
+              </div>
+            </div>
+          )}
+
           {activeHighlightStep !== null && (
             <div className="absolute top-3 left-3 px-3 py-1.5 rounded-lg bg-[#FF4757]/20 border border-[#FF4757]/40 text-xs text-[#FF4757]">
               Simulating Hop {activeHighlightStep} of 3 (Mock Chain)
@@ -603,10 +733,14 @@ export function MuleNetwork({
         </div>
 
         <PprtDirectorySearch
-          nodes={nodes}
+          nodes={allNodes ?? nodes}
           selectedNodeId={selectedNode?.id ?? null}
           onSelectNode={(node) => {
             setSelectedNodeId(node.id);
+            if (onViewModeChange && viewMode === "mule" && !nodes.some((n) => n.id === node.id)) {
+              onViewModeChange("all"); // not in a mule ring: show it in All activity
+              return;
+            }
             const target = graphData.nodes.find((n) => n.id === node.id) as
               | { x?: number; y?: number }
               | undefined;
@@ -703,6 +837,39 @@ export function MuleNetwork({
                   : "Unavailable"}
               </span>
             </div>
+            {(selectedNode.modelTier || selectedNode.knownMule) && (
+              <div className="flex justify-between">
+                <span className="text-slate-400">Mule model (bank data):</span>
+                <span className="font-mono text-white">
+                  {selectedNode.knownMule
+                    ? "Flagged by its bank"
+                    : `${selectedNode.modelTier}${
+                        typeof selectedNode.modelProbability === "number"
+                          ? ` (${Math.round(selectedNode.modelProbability * 100)}% chance)`
+                          : ""
+                      }`}
+                </span>
+              </div>
+            )}
+            {selectedNode.liveRing && (
+              <div className="flex justify-between">
+                <span className="text-slate-400">Live mule ring:</span>
+                <span className={`font-mono ${selectedNode.held ? "text-[#FACC15]" : "text-[#FF4757]"}`}>
+                  {selectedNode.held ? "On hold (holding ring money)" : "Money relayed through here"}
+                </span>
+              </div>
+            )}
+            {typeof selectedNode.layer === "number" && (
+              <div className="flex justify-between">
+                <span className="text-slate-400">Mule view layer:</span>
+                <span className="font-mono text-white">
+                  {selectedNode.layer === 0
+                    ? "Risky account"
+                    : `${selectedNode.layer} step${selectedNode.layer > 1 ? "s" : ""} from a risky account`}
+                  {(selectedNode.hiddenNeighbours ?? 0) > 0 ? ` · ${selectedNode.hiddenNeighbours} hidden` : ""}
+                </span>
+              </div>
+            )}
             <div className="flex justify-between">
               <span className="text-slate-400">Hops to Flagged:</span>
               <span className="font-mono text-white">
@@ -799,10 +966,14 @@ export function MuleNetwork({
                     <span className="text-slate-200">{l.hopLabel}</span>
                     <span
                       className={
-                        l.isMuleEdge ? "text-[#FF4757]" : "text-[#00D4AA]"
+                        l.status === "HELD"
+                          ? "text-[#FACC15]"
+                          : l.isMuleEdge
+                            ? "text-[#FF4757]"
+                            : "text-[#00D4AA]"
                       }
                     >
-                      {l.isMuleEdge ? "Taint Decay" : "Clean"}
+                      {l.status === "HELD" ? "Stopped (held)" : l.isMuleEdge ? "Taint Decay" : "Clean"}
                     </span>
                   </div>
                 ))}

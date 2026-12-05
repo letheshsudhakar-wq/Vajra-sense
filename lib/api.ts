@@ -4,6 +4,7 @@ import type {
   DpipNotifyBankRequest,
   DpipNotifyBankResponse,
   GraphSnapshotResponse,
+  GraphViewMode,
   HealthResponse,
   OprfEvaluateRequest,
   OprfEvaluateResponse,
@@ -128,7 +129,9 @@ export async function simulateScenario(
   const resolvedTier: "LOW" | "MEDIUM" | "HIGH" =
     tier === "RANDOM"
       ? (["LOW", "MEDIUM", "HIGH"] as const)[Math.floor(Math.random() * 3)]
-      : tier;
+      : tier === "LIVE_RING"
+        ? "HIGH" // the live ring needs the backend; mock mode shows a HIGH case
+        : tier;
 
   const mockMap: Record<
     "LOW" | "MEDIUM" | "HIGH",
@@ -482,7 +485,7 @@ export async function ingestSettledTransaction(
  */
 export async function fetchGraphSnapshot(
   mode: ApiMode = getApiMode(),
-  options?: { timeoutMs?: number; signal?: AbortSignal }
+  options?: { timeoutMs?: number; signal?: AbortSignal; view?: GraphViewMode; hops?: number }
 ): Promise<GraphSnapshotResponse> {
   if (mode !== "live") {
     return { nodes: [], edges: [] };
@@ -495,7 +498,11 @@ export async function fetchGraphSnapshot(
   options?.signal?.addEventListener("abort", onExternalAbort, { once: true });
 
   try {
-    const res = await fetch(`${baseUrl}/v1/graph`, {
+    const params = new URLSearchParams();
+    if (options?.view) params.set("view", options.view);
+    if (options?.hops) params.set("hops", String(options.hops));
+    const query = params.toString();
+    const res = await fetch(`${baseUrl}/v1/graph${query ? `?${query}` : ""}`, {
       method: "GET",
       signal: controller.signal,
     });

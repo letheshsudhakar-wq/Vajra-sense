@@ -63,6 +63,15 @@ MULE_META_TTL_S = 60.0
 
 TAINT_DECAY = 0.75
 TAINT_EPSILON = 0.01
+# Live mule-ring detection: follow money as it is forwarded from account to account.
+RING_WINDOW_S = 1800          # a relay counts if the money arrived within the last 30 minutes
+RELAY_MIN_SHARE = 0.5         # forwarding at least half of a recent inflow counts as relaying it
+RELAY_MIN_AMOUNT = 1000.0     # ignore small change
+RING_ALERT_RELAYS = 2         # victim -> A -> B -> C: A and B relayed = ring
+RING_HOLD_TAINT = 0.9
+RING_MEMBER_TAINT = 0.85
+RINGS_ACTIVE_KEY = "vajra:rings:active"
+HUB_MIN_DEGREE = 25           # accounts with more counterparties than this are hubs (merchants)
 MAX_TAINT_HOPS = 6
 RECENT_EVENTS_KEY = "vajra:events:recent"
 AUDIT_REVOCATIONS_KEY = "vajra:audit:revocations"
@@ -631,6 +640,8 @@ class TxIngestResponse(BaseModel):
     sender_taint: float
     receiver_taint: float
     propagated_nodes: list[TaintedNodeUpdate]
+    held: bool = False
+    ring: Optional[dict[str, Any]] = None
 
 
 class DemoResetResponse(BaseModel):
@@ -753,13 +764,13 @@ class DpipNotifyBankResponse(BaseModel):
 
 
 class SimulateScenarioRequest(BaseModel):
-    tier: Literal["LOW", "MEDIUM", "HIGH", "RANDOM"] = "RANDOM"
+    tier: Literal["LOW", "MEDIUM", "HIGH", "RANDOM", "LIVE_RING"] = "RANDOM"
 
 
 class SimulateScenarioResponse(BaseModel):
     status: str = "simulated"
     requested_tier: str
-    actual_tier: Literal["LOW", "MEDIUM", "HIGH"]
+    actual_tier: Literal["LOW", "MEDIUM", "HIGH", "LIVE_RING"]
     payee_pprt: str
     risk_score: float
     risk_tier: Literal["LOW", "MEDIUM", "HIGH", "UNKNOWN"]
@@ -1032,6 +1043,8 @@ async def _get_node_state(r: aioredis.Redis, node_id: str) -> dict[str, Any]:
         "device_account_count": int(data.get("device_account_count", 1)),
         "baseline_avg_amount": float(data["baseline_avg_amount"]) if "baseline_avg_amount" in data else None,
         "probationary": data.get("probationary") == "1",
+        "live_ring": data.get("live_ring") or None,
+        "held": data.get("hold") == "1",
         "last_seen": data.get("last_seen"),
     }
 
@@ -1161,6 +1174,166 @@ async def _propagate_taint_bfs(
     return updates
 
 
+def _relay_in_key(node_id: str) -> str:
+    return f"vajra:relay:in:{node_id}"
+
+
+def _ring_key(ring_id: str) -> str:
+    return f"vajra:ring:{ring_id}"
+
+
+def _short_node_label(node_id: str, node_hash: dict[str, str]) -> str:
+    if node_hash.get("persona"):
+        return node_hash["persona"]
+    return f"pprt_{node_id[:8]}...{node_id[-4:]}" if len(node_id) > 16 else node_id
+
+
+async def _ring_public(r: aioredis.Redis, ring_id: str) -> Optional[dict[str, Any]]:
+    data = await r.hgetall(_ring_key(ring_id))
+    if not data:
+        return None
+    nodes = json.loads(data.get("nodes", "[]"))
+    pipe = r.pipeline()
+    for n in nodes:
+        pipe.hgetall(_node_key(n))
+    hashes = await pipe.execute()
+    return {
+        "ring_id": ring_id,
+        "status": data.get("status", "forming"),
+        "nodes": [
+            {"pprt": n, "label": _short_node_label(n, h), "bank_id": h.get("bank_id"), "held": h.get("hold") == "1"}
+            for n, h in zip(nodes, hashes)
+        ],
+        "edges": json.loads(data.get("edges", "[]")),
+        "relays": int(data.get("max_depth", 0)),
+        "started_at": data.get("started_at"),
+        "elapsed_s": round(float(data.get("last_ts", 0)) - float(data.get("started_ts", 0)), 1),
+        "amount_in": float(data.get("amount_in", 0.0)),
+        "amount_held": float(data.get("amount_held", 0.0)),
+        "amount_blocked": float(data.get("amount_blocked", 0.0)),
+        "holder": data.get("holder") or None,
+        "trigger": data.get("trigger"),
+    }
+
+
+async def _ring_member_flagged(r: aioredis.Redis, nodes: list[str]) -> Optional[str]:
+    """Is an account on the path already HIGH risk? A single relay is only enough to hold money
+    when it passes through one: holding funds is a strong action, so MEDIUM isn't enough."""
+    for n in nodes:
+        mule = await _get_mule_score(r, n)
+        if mule is not None and (mule["known_mule"] or mule["tier"] == "HIGH"):
+            return "bank-flagged mule" if mule["known_mule"] else "mule model HIGH"
+        taint_raw = await r.hget(_node_key(n), "taint")
+        if taint_raw is not None and float(taint_raw) >= 0.75:
+            return "high-taint"
+    return None
+
+
+async def _track_relay(
+    r: aioredis.Redis, src: str, dst: str, amount: float, ts: float, tx_id: str, is_fraud: bool
+) -> Optional[dict[str, Any]]:
+    """Follow money through accounts while it moves. When an account forwards most of a payment it
+    received in the last RING_WINDOW_S, the two payments are one chain. A chain with
+    RING_ALERT_RELAYS relays (or one relay touching a flagged account) is a live mule ring: the
+    account now holding the money is put on hold before it can cash out."""
+    if amount < RELAY_MIN_AMOUNT:
+        return None
+    window_start = ts - RING_WINDOW_S
+    in_key = _relay_in_key(src)
+    await r.zremrangebyscore(in_key, "-inf", window_start)
+    recent = await r.zrangebyscore(in_key, window_start, ts + 1)
+
+    source = None
+    for member in reversed(recent):  # newest first
+        rec = json.loads(member)
+        if RELAY_MIN_SHARE * rec["amt"] <= amount <= rec["amt"] * 1.05:
+            source = rec
+            break
+
+    ring_id: Optional[str] = None
+    depth = 0
+    if source is not None:
+        depth = int(source.get("depth", 0)) + 1
+        ring_id = source.get("ring") or f"ring_{uuid.uuid4().hex[:10]}"
+        key = _ring_key(ring_id)
+        data = await r.hgetall(key)
+        if data:
+            nodes = json.loads(data["nodes"])
+            edges = json.loads(data["edges"])
+        else:
+            nodes = [source["src"], src]
+            edges = [{"src": source["src"], "dst": src, "amount": source["amt"], "tx_id": source["tx"]}]
+            data = {
+                "started_ts": str(source["ts"]),
+                "started_at": datetime.fromtimestamp(source["ts"], tz=timezone.utc).isoformat(),
+                "amount_in": str(source["amt"]),
+                "status": "forming",
+                "flagged_origin": "1" if source.get("fraud") else "0",
+            }
+        if dst not in nodes:
+            nodes.append(dst)
+        edges.append({"src": src, "dst": dst, "amount": amount, "tx_id": tx_id})
+        await r.hset(key, mapping={
+            **{k: v for k, v in data.items() if k in ("started_ts", "started_at", "amount_in", "status", "flagged_origin", "trigger", "amount_held", "amount_blocked", "holder")},
+            "nodes": json.dumps(nodes),
+            "edges": json.dumps(edges),
+            "last_ts": str(ts),
+            "max_depth": str(max(depth, int(data.get("max_depth", 0)))),
+        })
+        await r.expire(key, RING_WINDOW_S * 4)
+        await r.zadd(RINGS_ACTIVE_KEY, {ring_id: ts})
+
+    await r.zadd(_relay_in_key(dst), {json.dumps({
+        "tx": tx_id, "src": src, "amt": amount, "ts": ts, "ring": ring_id, "depth": depth,
+        "fraud": bool(is_fraud),
+    }, separators=(",", ":")): ts})
+    await r.expire(_relay_in_key(dst), RING_WINDOW_S * 2)
+
+    if ring_id is None:
+        return None
+
+    key = _ring_key(ring_id)
+    data = await r.hgetall(key)
+    nodes = json.loads(data["nodes"])
+    already_alerted = data.get("status") in ("alerted", "held")
+    trigger = None
+    if depth >= RING_ALERT_RELAYS:
+        trigger = f"money forwarded {depth} times within {int((ts - float(data['started_ts'])) / 60) + 1} min"
+    elif data.get("flagged_origin") == "1":
+        trigger = "relay of a reported fraud payment"
+    else:
+        flagged = await _ring_member_flagged(r, nodes[1:])
+        if flagged:
+            trigger = f"relay through a {flagged} account"
+
+    if trigger is None and not already_alerted:
+        return {"ring_id": ring_id, "status": "forming", "relays": depth}
+
+    # Alert: hold the account that holds the money now; mark the rest of the chain.
+    now_iso = datetime.now(timezone.utc).isoformat()
+    for n in nodes[1:]:
+        prev = float(await r.hget(_node_key(n), "taint") or 0.0)
+        target = RING_HOLD_TAINT if n == dst else RING_MEMBER_TAINT
+        mapping = {"live_ring": ring_id}
+        if target > prev:
+            mapping.update({"taint": f"{target:.6f}", "taint_score": f"{target:.6f}", "last_tainted_at": now_iso})
+        await r.hset(_node_key(n), mapping=mapping)
+    await r.hset(_node_key(dst), mapping={"hold": "1", "hold_since": now_iso})
+    held_total = float(data.get("amount_held", 0.0)) + amount
+    await r.hset(key, mapping={
+        "status": "alerted", "holder": dst, "amount_held": str(held_total),
+        "trigger": data.get("trigger") or trigger or "",
+    })
+    ring = await _ring_public(r, ring_id)
+    await broadcaster.publish(
+        "live_ring_extended" if already_alerted else "live_ring_detected",
+        {**(ring or {}), "action": "HOLD_DEBITS_AT_HOLDER",
+         "message": f"Mule ring detected ({trigger or 'extension'}). Debits held on the account now holding INR {amount:,.0f}."},
+        redis_client=r,
+    )
+    return ring
+
+
 # ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
@@ -1249,6 +1422,47 @@ async def tx_ingest(payload: TxIngestRequest) -> TxIngestResponse:
 
     src_bank, src_ifsc = _resolve_home_bank(src, raw_identifier=raw_src)
     dst_bank, dst_ifsc = _resolve_home_bank(dst, raw_identifier=raw_dst)
+    event_ts = float(payload.ts) if payload.ts is not None else time.time()
+
+    # A held account (live mule ring) cannot move money on: the payment is stopped, the money stays.
+    src_hold = await r.hmget(_node_key(src), ["hold", "live_ring", "taint"])
+    if src_hold[0] == "1":
+        ring_id = src_hold[1]
+        src_data = await r.hgetall(_node_key(src))
+        await r.hsetnx(_node_key(dst), "bank_id", dst_bank)
+        await r.hsetnx(_node_key(dst), "branch_ifsc", dst_ifsc)
+        dst_data = await r.hgetall(_node_key(dst))
+        await r.sadd(_out_edges_key(src), dst)
+        await r.sadd(_in_edges_key(dst), src)
+        src_taint = float(src_hold[2] or 0.0)
+        await r.hset(_tx_key(tx_id), mapping={
+            "tx_id": tx_id, "sender": src, "receiver": dst, "src_pprt": src, "dst_pprt": dst,
+            "sender_label": _short_node_label(src, src_data), "receiver_label": _short_node_label(dst, dst_data),
+            "amount": str(payload.amount), "risk_tier": "HIGH", "taint_score": f"{src_taint:.6f}",
+            "is_fraud": "0", "timestamp": now_iso, "status": "HELD", "live_ring": ring_id or "",
+            "metadata": json.dumps(payload.metadata),
+        })
+        ring = None
+        if ring_id:
+            blocked = float(await r.hget(_ring_key(ring_id), "amount_blocked") or 0.0) + payload.amount
+            await r.hset(_ring_key(ring_id), mapping={"amount_blocked": str(blocked), "status": "held"})
+            ring = await _ring_public(r, ring_id)
+        await broadcaster.publish(
+            "payment_held",
+            {
+                "tx_id": tx_id, "src_pprt": src, "dst_pprt": dst,
+                "sender_label": _short_node_label(src, src_data),
+                "receiver_label": _short_node_label(dst, dst_data),
+                "amount": payload.amount, "timestamp": now_iso, "ring": ring,
+                "message": f"Stopped INR {payload.amount:,.0f} leaving a held mule account.",
+            },
+            redis_client=r,
+        )
+        return TxIngestResponse(
+            status="held", tx_id=tx_id, src_pprt=src, dst_pprt=dst, sender=src, receiver=dst,
+            amount=payload.amount, sender_taint=round(src_taint, 6), receiver_taint=0.0,
+            propagated_nodes=[], held=True, ring=ring,
+        )
 
     pipe = r.pipeline()
     pipe.sadd(_out_edges_key(src), dst)
@@ -1294,6 +1508,7 @@ async def tx_ingest(payload: TxIngestRequest) -> TxIngestResponse:
         seeds.append((dst, explicit_taint, 0))
 
     propagated_nodes = await _propagate_taint_bfs(r, seeds, max_hops=payload.max_hops)
+    ring = await _track_relay(r, src, dst, payload.amount, event_ts, tx_id, payload.is_fraud)
 
     src_data = await r.hgetall(_node_key(src))
     dst_data = await r.hgetall(_node_key(dst))
@@ -1351,6 +1566,7 @@ async def tx_ingest(payload: TxIngestRequest) -> TxIngestResponse:
             "sender_taint": round(sender_taint, 6),
             "receiver_taint": taint_rounded,
             "propagated_nodes": [u.model_dump() for u in propagated_nodes],
+            "live_ring": (ring or {}).get("ring_id") if ring and ring.get("status") != "forming" else None,
         },
         redis_client=r,
     )
@@ -1366,6 +1582,7 @@ async def tx_ingest(payload: TxIngestRequest) -> TxIngestResponse:
         sender_taint=round(sender_taint, 6),
         receiver_taint=taint_rounded,
         propagated_nodes=propagated_nodes,
+        ring=ring,
     )
 
 
@@ -1529,6 +1746,16 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
             reason_codes.append("LOW_VELOCITY_ESTABLISHED_COUNTERPARTY")
             reasons.append("No flagged taint proximity detected")
     else:
+        live_ring = target_state["live_ring"] or token_state["live_ring"]
+        if live_ring:
+            reason_codes.append("LIVE_MULE_RING")
+            reasons.append(
+                "Part of a mule chain detected in the last 30 minutes: money arriving here is being "
+                "forwarded on; the bank has been asked to hold it"
+                if not (target_state["held"] or token_state["held"])
+                else "Account is on hold: it is holding money from a live mule chain"
+            )
+
         if target_state["probationary"] or token_state["probationary"]:
             reason_codes.append("PROBATIONARY_NEW_ACCOUNT")
             reasons.append("Newly opened account under DPIP probationary monitoring")
@@ -2076,9 +2303,74 @@ async def demo_reset() -> DemoResetResponse:
     )
 
 
+_background_tasks: set[asyncio.Task] = set()
+LIVE_RING_STEP_S = 2.5
+
+
+async def _run_live_ring_scenario(tag: str) -> None:
+    """A scam unfolding in real time among ordinary payments. Nothing is reported as fraud: the ring
+    is found only because money keeps being forwarded, and the cash-out is stopped."""
+    r = _require_redis()
+    who = {
+        "victim": (f"victim.{tag}@oksbi", "Victim (on a call)", "SBI"),
+        "a": (f"acct.a.{tag}@okicici", "Account A", "ICICI"),
+        "b": (f"acct.b.{tag}@okhdfc", "Account B", "HDFC"),
+        "c": (f"acct.c.{tag}@okaxis", "Account C", "AXIS"),
+        "cash": (f"cashout.{tag}@ybl", "Cash-out wallet", "YESB"),
+        "atm": (f"atm.agent.{tag}@paytm", "Cash agent", "PYTM"),
+        "shop": (f"freshmart.{tag}@okicici", "FreshMart (merchant)", "ICICI"),
+        "employer": (f"payroll.{tag}@okhdfc", "Employer payroll", "HDFC"),
+        "priya": (f"priya.{tag}@oksbi", "Priya (salary)", "SBI"),
+        "landlord": (f"landlord.{tag}@okaxis", "Landlord", "AXIS"),
+    }
+    for i in range(1, 7):
+        who[f"s{i}"] = (f"shopper{i}.{tag}@okaxis", f"Shopper {i}", "AXIS")
+    for key, (vpa, label, _bank) in who.items():
+        await r.hset(_node_key(_derive_oprf_token(vpa)), mapping={"persona": label})
+    await r.hset(_node_key(_derive_oprf_token(who["shop"][0])), mapping={"trust_shield": "0.920000", "is_merchant_acct": "1"})
+
+    steps: list[tuple[str, str, float]] = [
+        ("s1", "shop", 640.0), ("employer", "priya", 30000.0), ("s2", "shop", 1250.0),
+        ("victim", "a", 48500.0),                 # the scam payment (victim is on a call)
+        ("s3", "shop", 420.0), ("priya", "landlord", 18000.0),   # one relay, not a ring: rent
+        ("a", "b", 47200.0),                      # relay 1: ring forming
+        ("s4", "shop", 980.0), ("s5", "shop", 310.0),
+        ("b", "c", 46000.0),                      # relay 2: ring detected, C put on hold
+        ("s6", "shop", 1500.0),
+        ("c", "cash", 45500.0),                   # cash-out attempt: stopped
+        ("c", "atm", 20000.0),                    # second attempt: stopped
+    ]
+    try:
+        for n, (frm, to, amount) in enumerate(steps):
+            await tx_ingest(TxIngestRequest(
+                tx_id=f"LIVE-{tag}-{n:02d}", sender=who[frm][0], receiver=who[to][0], amount=amount,
+                ts=int(time.time()),
+            ))
+            await asyncio.sleep(LIVE_RING_STEP_S)
+    except Exception as exc:  # never crash the server from a demo task
+        logger.warning("live ring scenario stopped: %s", exc)
+
+
 @app.post("/v1/demo/simulate-scenario", response_model=SimulateScenarioResponse)
 async def simulate_scenario(payload: SimulateScenarioRequest) -> SimulateScenarioResponse:
     r = _require_redis()
+    if payload.tier == "LIVE_RING":
+        tag = uuid.uuid4().hex[:6]
+        task = asyncio.create_task(_run_live_ring_scenario(tag))
+        _background_tasks.add(task)
+        task.add_done_callback(_background_tasks.discard)
+        return SimulateScenarioResponse(
+            status="started",
+            requested_tier="LIVE_RING",
+            actual_tier="LIVE_RING",
+            payee_pprt=_derive_oprf_token(f"acct.c.{tag}@okaxis"),
+            risk_score=0.0,
+            risk_tier="UNKNOWN",
+            cooling_off_seconds=0,
+            intervention_mode="ALLOW",
+            reason_codes=["LIVE_RING_SCENARIO_STARTED"],
+            tx_ids=[f"LIVE-{tag}-{n:02d}" for n in range(13)],
+        )
     chosen_tier: Literal["LOW", "MEDIUM", "HIGH"] = (
         random.choice(["LOW", "MEDIUM", "HIGH"])
         if payload.tier == "RANDOM"
@@ -2315,8 +2607,14 @@ async def dpip_notify_bank(payload: DpipNotifyBankRequest) -> DpipNotifyBankResp
 @app.get("/v1/graph")
 async def get_graph_snapshot(
     limit: int = Query(default=200, ge=1, le=500, description="Max recent transactions/edges to return."),
+    view: Literal["all", "mule"] = Query(
+        default="all", description="all = everything; mule = risky accounts and their neighbourhood only."
+    ),
+    hops: int = Query(default=2, ge=1, le=3, description="With view=mule: steps out from a risky account."),
 ) -> dict[str, Any]:
     r = _require_redis()
+    # In the mule view the filter needs the whole picture first; the limit applies to what is shown.
+    edge_cap = 5000 if view == "mule" else limit
 
     node_keys: list[str] = [k async for k in r.scan_iter(match="vajra:node:*", count=200)]
     tx_keys: list[str] = [k async for k in r.scan_iter(match="vajra:tx:*", count=200)]
@@ -2328,11 +2626,16 @@ async def get_graph_snapshot(
         for key in node_keys:
             pipe.hgetall(key)
         node_hashes = await pipe.execute()
+        node_ids = [k.removeprefix("vajra:node:") for k in node_keys]
+        # Mule model scores for every node in one round trip.
+        try:
+            raw_scores = await r.hmget(MULE_KEY, [n[:MULE_FIELD_HEX].lower() for n in node_ids]) if node_ids else []
+        except Exception:
+            raw_scores = [None] * len(node_ids)
 
-        for key, data in zip(node_keys, node_hashes):
+        for node_id, data, raw_score in zip(node_ids, node_hashes, raw_scores):
             if not data:
                 continue
-            node_id = key.removeprefix("vajra:node:")
             taint_score = float(data.get("taint") or data.get("taint_score") or 0.0)
             trust_shield = float(data.get("trust_shield", 0.0))
             hop_raw = data.get("hop_distance") or data.get("hops_to_flagged")
@@ -2351,6 +2654,15 @@ async def get_graph_snapshot(
                 risk_tier = "HIGH"
             else:
                 risk_tier = "MEDIUM"
+
+            model = json.loads(raw_score) if raw_score else None
+            model_tier = model["t"] if model else None
+            known_mule = bool(model and model.get("k"))
+            rank = {"LOW": 0, "MEDIUM": 1, "HIGH": 2}
+            if known_mule:
+                risk_tier = "HIGH"
+            elif model_tier and trust_shield < 0.8 and rank[model_tier] > rank[risk_tier]:
+                risk_tier = model_tier
 
             bank_id, branch_ifsc = _resolve_home_bank(
                 node_id,
@@ -2375,6 +2687,11 @@ async def get_graph_snapshot(
                     "outflow_15m": round(outflow_15m, 2),
                     "tx_count": int(data.get("tx_count", 0)),
                     "last_seen": data.get("last_seen"),
+                    "model_tier": model_tier,
+                    "model_probability": round(float(model["s"]), 6) if model else None,
+                    "known_mule": known_mule,
+                    "live_ring": data.get("live_ring") or None,
+                    "held": data.get("hold") == "1",
                 }
             )
 
@@ -2413,10 +2730,12 @@ async def get_graph_snapshot(
                     "taint_score": float(data.get("taint_score", dst_node["taint_score"] if dst_node else 0.0)),
                     "is_fraud": data.get("is_fraud") == "1",
                     "timestamp": data.get("timestamp"),
+                    "status": data.get("status") or "COMPLETED",
+                    "live_ring": data.get("live_ring") or None,
                 }
             )
 
-    if out_keys and len(edges) < limit:
+    if out_keys and len(edges) < edge_cap:
         pipe = r.pipeline()
         for key in out_keys:
             pipe.smembers(key)
@@ -2425,7 +2744,7 @@ async def get_graph_snapshot(
         for key, targets in zip(out_keys, out_sets):
             src = key.removeprefix("vajra:graph:out:")
             for dst in targets or ():
-                if (src, dst) not in seen_pairs and len(edges) < limit:
+                if (src, dst) not in seen_pairs and len(edges) < edge_cap:
                     seen_pairs.add((src, dst))
                     src_node = node_by_id.get(src)
                     dst_node = node_by_id.get(dst)
@@ -2445,11 +2764,81 @@ async def get_graph_snapshot(
                             "taint_score": dst_node["taint_score"] if dst_node else 0.0,
                             "is_fraud": False,
                             "timestamp": None,
+                            "status": "COMPLETED",
+                            "live_ring": None,
                         }
                     )
 
     edges.sort(key=lambda e: e.get("timestamp") or "", reverse=True)
-    return {"nodes": nodes, "edges": edges[:limit]}
+    if view == "all":
+        return {"nodes": nodes, "edges": edges[:limit]}
+    return _mule_view(nodes, edges, hops=hops, limit=limit)
+
+
+def _mule_view(nodes: list[dict[str, Any]], edges: list[dict[str, Any]], hops: int, limit: int) -> dict[str, Any]:
+    """Keep risky accounts (seeds) and the accounts within `hops` payments of them; fold the rest
+    into counts. Hubs (merchants with many counterparties) are shown but not expanded through."""
+    neighbours: dict[str, set[str]] = {}
+    for e in edges:
+        neighbours.setdefault(e["source"], set()).add(e["target"])
+        neighbours.setdefault(e["target"], set()).add(e["source"])
+    by_id = {n["id"]: n for n in nodes}
+
+    def is_seed(n: dict[str, Any]) -> bool:
+        return (
+            n["risk_tier"] in ("HIGH", "MEDIUM")
+            or bool(n.get("live_ring"))
+            or bool(n.get("held"))
+            or bool(n.get("known_mule"))
+        )
+
+    layer: dict[str, int] = {n["id"]: 0 for n in nodes if is_seed(n)}
+    frontier = list(layer)
+    for depth in range(1, hops + 1):
+        nxt: list[str] = []
+        for node_id in frontier:
+            if depth > 1 and len(neighbours.get(node_id, ())) >= HUB_MIN_DEGREE:
+                continue  # don't walk through a hub
+            for nb in neighbours.get(node_id, ()):
+                if nb not in layer:
+                    layer[nb] = depth
+                    nxt.append(nb)
+        frontier = nxt
+
+    shown_nodes = []
+    for node_id, lay in layer.items():
+        n = by_id.get(node_id)
+        if n is None:
+            continue
+        degree = len(neighbours.get(node_id, ()))
+        hidden = sum(1 for nb in neighbours.get(node_id, ()) if nb not in layer)
+        shown_nodes.append({**n, "layer": lay, "is_hub": degree >= HUB_MIN_DEGREE and lay > 0,
+                            "hidden_neighbours": hidden})
+    shown_edges = [e for e in edges if e["source"] in layer and e["target"] in layer]
+    return {
+        "nodes": shown_nodes,
+        "edges": shown_edges[:limit],
+        "summary": {
+            "view": "mule",
+            "hops": hops,
+            "seeds": sum(1 for v in layer.values() if v == 0),
+            "shown_nodes": len(shown_nodes),
+            "hidden_nodes": max(0, len(nodes) - len(shown_nodes)),
+            "shown_edges": min(len(shown_edges), limit),
+            "hidden_edges": max(0, len(edges) - len(shown_edges)),
+        },
+    }
+
+
+@app.get("/v1/rings")
+async def list_live_rings(limit: int = Query(default=10, ge=1, le=50)) -> dict[str, Any]:
+    """Live mule rings seen in the last RING_WINDOW_S, newest first."""
+    r = _require_redis()
+    cutoff = time.time() - RING_WINDOW_S * 4
+    await r.zremrangebyscore(RINGS_ACTIVE_KEY, "-inf", cutoff)
+    ids = await r.zrevrange(RINGS_ACTIVE_KEY, 0, limit - 1)
+    rings = [ring for ring in [await _ring_public(r, i) for i in ids] if ring and ring["status"] != "forming"]
+    return {"rings": rings}
 
 
 @app.get("/v1/stream/events")

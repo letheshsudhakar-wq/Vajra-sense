@@ -67,7 +67,12 @@ export function useEventStream(
                 ? "TX_INGEST"
                 : parsed?.type === "SCAM_REPORTED" || parsed?.type === "TOKEN_PUBLISHED"
                   ? "TAINT_PROPAGATE"
-                  : "SSE_CONNECT";
+                  : parsed?.type === "live_ring_detected" || parsed?.type === "live_ring_extended"
+                    ? "LIVE_RING"
+                    : parsed?.type === "payment_held"
+                      ? "PAYMENT_HELD"
+                      : "SSE_CONNECT";
+          const message = typeof parsed?.data?.message === "string" ? parsed.data.message : null;
 
           const pprt =
             (typeof parsed?.data?.dst_pprt === "string" && parsed.data.dst_pprt) ||
@@ -81,7 +86,7 @@ export function useEventStream(
               timestamp,
               eventType,
               pprtSnippet: pprt.length > 16 ? `${pprt.slice(0, 12)}...${pprt.slice(-4)}` : pprt,
-              detail: rawData.slice(0, 140),
+              detail: (message ?? rawData).slice(0, 140),
               isMock: false,
             },
             ...prev.slice(0, 49),
