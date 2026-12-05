@@ -1,7 +1,7 @@
 "use client";
 
 import dynamic from "next/dynamic";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createElement, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ZoomIn, ZoomOut, Maximize2, RotateCcw, ShieldAlert, CheckCircle2, Lock } from "lucide-react";
 import { getApiMode, notifyHomeBank } from "@/lib/api";
 import { formatInr } from "@/lib/utils";
@@ -179,13 +179,149 @@ const RISK_COLORS: Record<RiskTier, string> = {
   UNKNOWN: "#64748B",
 };
 const NODE_RADIUS = 17;
-const COLUMN_GAP = 148;
-const ROW_GAP = 84;
+const LABEL_WIDTH = 110;
+const ACCOUNT_SPACING_X = LABEL_WIDTH + 10;
+const ACCOUNT_SPACING_Y = 77;
+const GRAPH_HEIGHT = 380;
+const BRANCH_LENGTH = 132;
+const MIN_ZOOM = 0.06;
 
 interface GraphPosition {
   x: number;
   y: number;
-  column: number;
+  layer?: number;
+}
+
+function accountAngle(id: string) {
+  let hash = 2166136261;
+  for (let index = 0; index < id.length; index++) {
+    hash = Math.imul(hash ^ id.charCodeAt(index), 16777619);
+  }
+  hash = Math.imul(hash ^ (hash >>> 16), 0x85ebca6b);
+  return ((hash ^ (hash >>> 13)) >>> 0) / 4294967296 * 2 * Math.PI;
+}
+
+function placeAccount(
+  id: string,
+  layer: number | undefined,
+  neighbours: GraphPosition[],
+  occupied: Map<string, GraphPosition>,
+  overlapsAccount: (x: number, y: number) => boolean,
+): GraphPosition {
+  if (occupied.size === 0) return { x: 0, y: 0, layer };
+
+  const anchors = neighbours.length ? neighbours : [...occupied.values()];
+  const center = anchors.reduce(
+    (sum, point) => ({ x: sum.x + point.x / anchors.length, y: sum.y + point.y / anchors.length }),
+    { x: 0, y: 0 },
+  );
+  const direction = neighbours.reduce((sum, point) => sum + Math.sign((layer ?? 0) - (point.layer ?? 0)), 0);
+  const angle = accountAngle(id);
+  // Layer order nudges branches left or right. Each account gets its own angle.
+  const preferredAngle = direction === 0
+    ? angle
+    : (direction < 0 ? Math.PI : 0) + (Math.sin(angle) < 0 ? -1 : 1) * (0.35 + 0.50 * Math.abs(Math.cos(angle)));
+  const preferredX = center.x + Math.cos(preferredAngle) * BRANCH_LENGTH;
+  const preferredY = center.y + Math.sin(preferredAngle) * BRANCH_LENGTH;
+
+  // Reserve room for the circle and both label lines before drawing anything.
+  for (let radius = BRANCH_LENGTH; ; radius += 38) {
+    let best: GraphPosition | undefined;
+    let bestScore = Infinity;
+    const samples = Math.ceil(2 * Math.PI * radius / 42);
+    for (let step = 0; step < samples; step++) {
+      const bearing = preferredAngle + 2 * Math.PI * step / samples;
+      const x = center.x + Math.cos(bearing) * radius;
+      const y = center.y + Math.sin(bearing) * radius;
+      const score = (x - preferredX) ** 2 + (y - preferredY) ** 2;
+      if (score < bestScore && !overlapsAccount(x, y)) {
+        best = { x, y, layer };
+        bestScore = score;
+      }
+    }
+    if (best) return best;
+  }
+}
+
+function placeNewAccounts(
+  positions: Map<string, GraphPosition>,
+  nodes: GraphNode[],
+  links: GraphLink[],
+  layers: Map<string, number | undefined>,
+) {
+  const cells = new Map<string, GraphPosition[]>();
+  const cellKey = (x: number, y: number) => x + ":" + y;
+  const reserve = (point: GraphPosition) => {
+    const key = cellKey(Math.floor(point.x / ACCOUNT_SPACING_X), Math.floor(point.y / ACCOUNT_SPACING_Y));
+    const points = cells.get(key);
+    if (points) points.push(point);
+    else cells.set(key, [point]);
+  };
+  for (const point of positions.values()) reserve(point);
+  const overlapsAccount = (x: number, y: number) => {
+    const column = Math.floor(x / ACCOUNT_SPACING_X);
+    const row = Math.floor(y / ACCOUNT_SPACING_Y);
+    for (let c = column - 1; c <= column + 1; c++) {
+      for (let r = row - 1; r <= row + 1; r++) {
+        if (cells.get(cellKey(c, r))?.some((point) =>
+          Math.abs(x - point.x) < ACCOUNT_SPACING_X && Math.abs(y - point.y) < ACCOUNT_SPACING_Y
+        )) return true;
+      }
+    }
+    return false;
+  };
+
+  const neighbours = new Map(nodes.map(({ id }) => [id, new Set<string>()]));
+  for (const { source, target } of links) {
+    const outgoing = neighbours.get(source);
+    const incoming = neighbours.get(target);
+    if (source === target || !outgoing || !incoming) continue;
+    outgoing.add(target);
+    incoming.add(source);
+  }
+
+  const pending = new Set(nodes.filter(({ id }) => !positions.has(id)).map(({ id }) => id));
+  const compare = (a: string, b: string) =>
+    (layers.get(a) ?? Infinity) - (layers.get(b) ?? Infinity)
+    || (neighbours.get(b)?.size ?? 0) - (neighbours.get(a)?.size ?? 0)
+    || a.localeCompare(b, "en");
+  const roots = [...pending].sort(compare);
+  const anchored = roots.filter((id) => [...neighbours.get(id)!].some((other) => positions.has(other)));
+
+  // Grow from existing accounts first, then seed any disconnected components.
+  for (const root of [...anchored, ...roots]) {
+    if (!pending.has(root)) continue;
+    const queue = [root];
+    pending.delete(root);
+    for (let index = 0; index < queue.length; index++) {
+      const id = queue[index];
+      const adjacent = [...neighbours.get(id)!].sort(compare);
+      const anchors = adjacent.flatMap((other) => {
+        const point = positions.get(other);
+        return point ? [point] : [];
+      });
+      const point = placeAccount(id, layers.get(id), anchors, positions, overlapsAccount);
+      positions.set(id, point);
+      reserve(point);
+      for (const other of adjacent) {
+        if (pending.delete(other)) queue.push(other);
+      }
+    }
+  }
+}
+
+function drawShortLabel(ctx: CanvasRenderingContext2D, text: string, x: number, y: number) {
+  if (ctx.measureText(text).width > LABEL_WIDTH) {
+    const characters = Array.from(text);
+    while (ctx.measureText(characters.join("") + "…").width > LABEL_WIDTH) characters.pop();
+    text = characters.join("").trimEnd() + "…";
+  }
+  const width = ctx.measureText(text).width;
+  ctx.save();
+  ctx.fillStyle = "#0D1117F2";
+  ctx.fillRect(x - width / 2 - 3, y - 1, width + 6, 14);
+  ctx.restore();
+  ctx.fillText(text, x, y);
 }
 
 function endpointId(endpoint: unknown) {
@@ -246,31 +382,25 @@ export function MuleNetwork({
     const positions = positionsByMode.current[viewMode];
     const newNodes = nodes.filter((node) => !positions.has(node.id));
     if (newNodes.length > 0) {
-      const rowsByColumn = new Map<number, number>();
-      for (const { column } of positions.values()) {
-        rowsByColumn.set(column, (rowsByColumn.get(column) ?? 0) + 1);
-      }
       const flowColumns = viewMode === "mule" ? computeFlowColumns(nodes, links) : null;
       // The filtered view may normalize layers for its own summary.
       const sourceLayers = new Map(allNodes?.map(({ id, layer }) => [id, layer]));
-      newNodes.sort((a, b) => a.id.localeCompare(b.id, "en"));
-      for (const node of newNodes) {
+      const layers = new Map(newNodes.map((node) => {
         const layer = sourceLayers.get(node.id) ?? node.layer;
-        const column = flowColumns
+        const displayLayer = flowColumns
           ? (isDemoTopology ? DEMO_LAYERS.get(node.id) : undefined)
             ?? (typeof layer === "number" && Number.isFinite(layer)
               ? Math.max(0, Math.round(layer))
               : resolveCascadeLayer(node, links) ?? flowColumns.get(node.id) ?? 0)
-          : positions.size % 4;
-        const row = rowsByColumn.get(column) ?? 0;
-        positions.set(node.id, { column, x: column * COLUMN_GAP, y: row * ROW_GAP });
-        rowsByColumn.set(column, row + 1);
-      }
+          : undefined;
+        return [node.id, displayLayer] as const;
+      }));
+      placeNewAccounts(positions, nodes, links, layers);
     }
 
     const positionedNodes = nodes.map((node) => {
-      const { x, y, column } = positions.get(node.id)!;
-      return { ...node, x, y, fx: x, fy: y, displayLayer: viewMode === "mule" ? column : undefined };
+      const { x, y, layer } = positions.get(node.id)!;
+      return { ...node, x, y, fx: x, fy: y, displayLayer: layer };
     });
     const nodeIds = new Set(nodes.map((node) => node.id));
     const pairCounts = new Map<string, number>();
@@ -284,20 +414,29 @@ export function MuleNetwork({
         const offset = Math.ceil(index / 2) * (index % 2 === 0 ? -1 : 1);
         const curvature = link.source === link.target
           ? 0.45 + index * 0.12
-          : offset * 0.16 * (forward ? 1 : -1);
+          : (offset * 0.16 + 0.07 * Math.sign(Math.sin(accountAngle(pair)))) * (forward ? 1 : -1);
         return { ...link, curvature };
       });
     return { nodes: positionedNodes, links: visibleLinks };
   }, [nodes, links, isDemoTopology, viewMode, allNodes]);
 
-  const visibleLayers = [...new Set(graphData.nodes.flatMap(({ displayLayer }) =>
-    displayLayer === undefined ? [] : [displayLayer]
-  ))];
   const selectedLayer = graphData.nodes.find((node) => node.id === selectedNode?.id)?.displayLayer;
   const lastFittedGraph = useRef<ForceGraphRef>(null);
 
   const fitGraph = useCallback(() => {
-    fgRef.current?.zoomToFit(0, 66);
+    const graph = fgRef.current;
+    const bounds = graph?.getGraphBbox();
+    if (!bounds || !containerRef.current) return;
+    const [left, right] = bounds.x;
+    const [top, bottom] = bounds.y;
+    // The library bounds include circles. Include labels and the controls above them.
+    const labelOverflow = LABEL_WIDTH - 2 * NODE_RADIUS;
+    graph.centerAt((left + right) / 2, (top + bottom + 18) / 2);
+    graph.zoom(Math.min(
+      2,
+      (containerRef.current.clientWidth - 32) / (right - left + labelOverflow),
+      (GRAPH_HEIGHT - 88) / (bottom - top + 38),
+    ));
   }, []);
 
   useEffect(() => {
@@ -331,7 +470,7 @@ export function MuleNetwork({
   const handleZoomOut = () => {
     if (!fgRef.current) return;
     const current = fgRef.current.zoom();
-    fgRef.current.zoom(Math.max(0.5, current * 0.8), 220);
+    fgRef.current.zoom(Math.max(MIN_ZOOM, current * 0.8), 220);
   };
 
   const linkIsConnected = (link: { source?: unknown; target?: unknown }) =>
@@ -396,7 +535,13 @@ export function MuleNetwork({
           </div>
         </div>
 
-        <div className="relative bg-[#0D1117]">
+        <div
+          className="relative bg-[#0D1117]"
+          style={{
+            backgroundImage: "radial-gradient(circle, #94A3B826 1px, transparent 1px)",
+            backgroundSize: "19px 19px",
+          }}
+        >
           {/* Graph Controls */}
           <div className="absolute top-3 right-3 z-10 flex items-center gap-1 bg-[#18181B]/95 border border-[#27272A] rounded-lg p-1">
             <button
@@ -467,10 +612,10 @@ export function MuleNetwork({
               key={viewMode}
               ref={fgRef}
               width={width}
-              height={380}
+              height={GRAPH_HEIGHT}
               graphData={graphData}
-              backgroundColor="#0D1117"
-              minZoom={0.35}
+              backgroundColor="transparent"
+              minZoom={MIN_ZOOM}
               maxZoom={3}
               cooldownTicks={0}
               nodeRelSize={NODE_RADIUS}
@@ -483,35 +628,29 @@ export function MuleNetwork({
               linkCurvature={(link) => link.curvature}
               linkLineDash={(link) => link.status === "HELD" ? [5, 4] : null}
               linkLabel={(link) => (link.status === "HELD" ? "Held \u00b7 \u20b9" : "\u20b9") + formatInr(link.amount)}
+              nodeLabel={(node) => createElement("div", { className: "max-w-72 px-2 py-1 text-xs" },
+                <div className="font-semibold text-[#E2E8F0]">{node.label}</div>,
+                <div className="break-all font-mono text-[#E2E8F0]">{node.id}</div>,
+                node.pprt && node.pprt !== node.id
+                  ? <div className="break-all text-[#94A3B8]">{node.pprt}</div>
+                  : null,
+                <div className="text-[#94A3B8]">{[node.role, node.bankNode].filter(Boolean).join(" · ")}</div>,
+              )}
               onEngineStop={() => {
                 const graph = fgRef.current;
                 if (!graph || lastFittedGraph.current === graph) return;
                 lastFittedGraph.current = graph;
                 fitGraph();
               }}
-              onRenderFramePre={(ctx) => {
-                ctx.save();
-                ctx.textAlign = "center";
-                ctx.font = "600 11px sans-serif";
-                ctx.fillStyle = "#94A3B8";
-                ctx.strokeStyle = "#263242";
-                ctx.lineWidth = 1;
-                for (const layer of visibleLayers) {
-                  const x = layer * COLUMN_GAP;
-                  const name = LAYER_NAMES[layer];
-                  ctx.fillText("L" + layer + (name ? " \u00b7 " + name : ""), x, -44, COLUMN_GAP - 12);
-                  ctx.beginPath();
-                  ctx.moveTo(x - COLUMN_GAP / 2 + 10, -34);
-                  ctx.lineTo(x + COLUMN_GAP / 2 - 10, -34);
-                  ctx.stroke();
-                }
-                ctx.restore();
-              }}
-              nodeCanvasObject={(node, ctx) => {
+              nodeCanvasObject={(node, ctx, scale) => {
                 if (node.x === undefined || node.y === undefined) return;
                 const { x, y } = node;
                 const color = RISK_COLORS[node.riskTier as RiskTier];
                 ctx.save();
+                ctx.beginPath();
+                ctx.arc(x, y, NODE_RADIUS + 5, 0, 2 * Math.PI);
+                ctx.fillStyle = color + "12";
+                ctx.fill();
                 ctx.beginPath();
                 ctx.arc(x, y, NODE_RADIUS, 0, 2 * Math.PI);
                 ctx.fillStyle = "#1C2430";
@@ -533,7 +672,7 @@ export function MuleNetwork({
                 ctx.font = "600 11px sans-serif";
                 ctx.fillStyle = "#E2E8F0";
                 if (node.displayLayer !== undefined) {
-                  ctx.fillText("L" + node.displayLayer, x, y, NODE_RADIUS * 1.6);
+                  ctx.fillText("L" + node.displayLayer, x, y);
                 } else {
                   ctx.beginPath();
                   ctx.arc(x, y, 3, 0, 2 * Math.PI);
@@ -541,17 +680,17 @@ export function MuleNetwork({
                   ctx.fill();
                 }
 
-                ctx.textBaseline = "top";
-                ctx.fillStyle = "#E2E8F0";
-                ctx.font = "600 12px sans-serif";
-                ctx.fillText(node.label, x, y + NODE_RADIUS + 8, COLUMN_GAP - 14);
-                ctx.font = "11px sans-serif";
-                ctx.fillStyle = "#94A3B8";
-                ctx.fillText(
-                  [node.held ? "On hold" : node.riskTier, node.hiddenNeighbours ? "+" + node.hiddenNeighbours + " hidden" : ""]
-                    .filter(Boolean).join(" \u00b7 "),
-                  x, y + NODE_RADIUS + 23, COLUMN_GAP - 14
-                );
+                if (scale >= 0.6) {
+                  ctx.textBaseline = "top";
+                  ctx.fillStyle = "#E2E8F0";
+                  ctx.font = "600 12px system-ui, sans-serif";
+                  drawShortLabel(ctx, node.label, x, y + NODE_RADIUS + 8);
+                  ctx.font = "11px system-ui, sans-serif";
+                  ctx.fillStyle = "#94A3B8";
+                  const status = node.held ? "On hold" : node.riskTier;
+                  const detail = node.hiddenNeighbours ? `${status} · +${node.hiddenNeighbours} hidden` : status;
+                  drawShortLabel(ctx, detail, x, y + NODE_RADIUS + 23);
+                }
                 ctx.restore();
               }}
               onNodeDrag={(node) => {
