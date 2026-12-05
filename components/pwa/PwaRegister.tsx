@@ -4,15 +4,17 @@ import { useEffect, useState } from "react";
 import { WifiOff } from "lucide-react";
 
 export function PwaRegister() {
-  const [isOffline, setIsOffline] = useState(() =>
-    typeof navigator !== "undefined" ? !navigator.onLine : false
-  );
+  const [isOffline, setIsOffline] = useState(false);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
 
     const handleOnline = () => setIsOffline(false);
     const handleOffline = () => setIsOffline(true);
+    const syncTimer = setTimeout(() => {
+      setIsOffline(!navigator.onLine);
+    }, 0);
+
     window.addEventListener("online", handleOnline);
     window.addEventListener("offline", handleOffline);
 
@@ -24,6 +26,7 @@ export function PwaRegister() {
     }
 
     return () => {
+      clearTimeout(syncTimer);
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("offline", handleOffline);
     };
