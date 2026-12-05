@@ -223,6 +223,57 @@ export interface SimulateScenarioResponse {
   tx_ids: string[];
 }
 
+export interface EddExplainabilityDriver {
+  code: string;
+  feature: string;
+  attribution: string;
+  description: string;
+}
+
+export interface EddTransactionTraceItem {
+  tx_id: string;
+  hop: number;
+  direction: "INBOUND" | "OUTBOUND" | "DOWNSTREAM_CASCADE";
+  src_pprt: string;
+  dst_pprt: string;
+  src_label?: string;
+  dst_label?: string;
+  counterparty_pprt: string;
+  counterparty_label?: string;
+  amount: number;
+  risk_tier: RiskTier;
+  risk_score?: number;
+  timestamp: string | null;
+}
+
+export interface EddReportResponse {
+  report_id: string;
+  generated_at: string;
+  regulatory_alignment: string;
+  subject: {
+    pprt: string;
+    label: string;
+    bank: string;
+    masked_ifsc: string;
+    cascade_layer: number | null;
+    risk_score: number;
+    risk_tier: RiskTier;
+    taint_score: number;
+    pass_through_15m_pct: number;
+    freeze_status: string;
+    freeze_until?: string | null;
+    dpip_alerts_count?: number;
+  };
+  explainability_drivers: EddExplainabilityDriver[];
+  transaction_trace: EddTransactionTraceItem[];
+  audit_proof: {
+    sha256_chain_head: string;
+    branch_ledger_head?: string | null;
+    privacy_guarantee: string;
+    recommended_compliance_action: string;
+  };
+}
+
 export interface ApiErrorDetail {
   message: string;
   status?: number;

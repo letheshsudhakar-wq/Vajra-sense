@@ -3635,6 +3635,529 @@ async def list_live_rings(limit: int = Query(default=10, ge=1, le=50)) -> dict[s
     return {"rings": rings}
 
 
+_EDD_DRIVER_CATALOG: dict[str, tuple[str, str, str]] = {
+    "HIGH_PASSTHROUGH_VELOCITY_15M": (
+        "15m Pass-Through Velocity",
+        "HIGH",
+        "Outflow/inflow ratio within 15 minutes exceeds rapid mule pass-through thresholds.",
+    ),
+    "RAPID_FAN_OUT_HOLD_TIME_UNDER_45S": (
+        "Rapid Fan-Out Velocity",
+        "HIGH",
+        "Incoming funds forwarded across multiple counterparties with sub-45s median hold time.",
+    ),
+    "MULTI_HOP_MULE_CASCADE_LAYERING": (
+        "Multi-Hop Mule Cascade Layering",
+        "HIGH",
+        "Account participates in a multi-hop layering chain distributing funds toward cash-out.",
+    ),
+    "1_HOP_MULE_TAINT_PROXIMITY": (
+        "1-Hop Flagged Mule Proximity",
+        "HIGH",
+        "Direct 1-hop graph edge proximity to a confirmed/flagged mule source (γ=0.75 decay).",
+    ),
+    "2_HOP_MULE_TAINT_PROXIMITY": (
+        "2-Hop Flagged Mule Proximity",
+        "HIGH",
+        "2-hop downstream graph taint propagation from a flagged mule cluster.",
+    ),
+    "3_HOP_MULE_TAINT_PROXIMITY": (
+        "3-Hop Layering Proximity",
+        "MEDIUM",
+        "3-hop layering topology proximity with exponential taint decay.",
+    ),
+    "SHARED_DEVICE_RENTED_MULE": (
+        "Shared Device / Ring Proximity",
+        "HIGH",
+        "Device fingerprint shared across multiple distinct UPI accounts (rented mule indicator).",
+    ),
+    "LIVE_MULE_RING": (
+        "Live Mule Ring Activity",
+        "HIGH",
+        "Account relayed funds inside an active 30-minute live mule ring.",
+    ),
+    "ACTIVE_VOICE_CALL_DETECTED": (
+        "Active Call Coercion Signal",
+        "HIGH",
+        "Payer exhibited an active voice call during payment initiation (social-engineering indicator).",
+    ),
+    "HIGH_VALUE_TRANSFER": (
+        "High-Value Transfer Velocity",
+        "MEDIUM",
+        "Single transfer amount >= ₹50,000 triggers elevated MRM velocity threshold.",
+    ),
+    "ELEVATED_TRANSFER_AMOUNT": (
+        "Elevated Transfer Amount",
+        "MEDIUM",
+        "Transfer amount >= ₹10,000 increases risk weighting for unverified/flagged payees.",
+    ),
+    "FIRST_TIME_QR_PAYEE": (
+        "First-Time QR Payee",
+        "MEDIUM",
+        "First-time payment initiated via scanned QR code without prior bilateral history.",
+    ),
+    "NEW_UNVERIFIED_PAYEE": (
+        "Unseen Payee High-Value Velocity",
+        "LOW",
+        "Unseen PPRT without verified Trust Shield history.",
+    ),
+    "SLEEPER_MULE_REGIME_SPIKE": (
+        "Sleeper Mule Regime Shift",
+        "HIGH",
+        "Aged/dormant account exhibited >10x Z-score spike above historical baseline.",
+    ),
+    "MULEHUNTER_INTRA_BANK_ALERT": (
+        "RBIH MuleHunter.ai Signal",
+        "HIGH",
+        "Account flagged by RBIH MuleHunter.ai intra-bank behavioral telemetry.",
+    ),
+    "BANK_FLAGGED_MULE_ACCOUNT": (
+        "Bank-Flagged Mule Account",
+        "HIGH",
+        "Home bank intelligence marked this PPRT as a confirmed mule account.",
+    ),
+    "MULE_MODEL_HIGH": (
+        "RBIH Behavioral Model (HIGH)",
+        "HIGH",
+        "Calibrated LightGBM/RBIH classifier scored HIGH mule probability.",
+    ),
+    "MULE_MODEL_MEDIUM": (
+        "RBIH Behavioral Model (MEDIUM)",
+        "MEDIUM",
+        "Calibrated LightGBM/RBIH classifier scored MEDIUM mule probability.",
+    ),
+    "TRUST_SHIELD_VERIFIED_HISTORY": (
+        "Innocent-User Trust Shield",
+        "LOW",
+        "Verified high-volume merchant history suppressed false-positive taint elevation.",
+    ),
+}
+
+
+@app.get("/v1/node/{pprt}/edd-report")
+async def get_node_edd_report(pprt: str) -> dict[str, Any]:
+    """Generate a 1-click RBIH MuleHunter.ai & RBI MRM 2026 Enhanced Due Diligence (EDD) dossier."""
+    r = _require_redis()
+    _, resolved_pprt = _resolve_target_pprt(pprt)
+    node_data = await r.hgetall(_node_key(resolved_pprt))
+
+    tx_keys: list[str] = [k async for k in r.scan_iter(match="vajra:tx:*", count=200)]
+    edge_keys: list[str] = [k async for k in r.scan_iter(match="vajra:graph:edge:*", count=200)]
+    node_keys: list[str] = [k async for k in r.scan_iter(match="vajra:node:*", count=200)]
+
+    tx_hashes: list[dict[str, str]] = []
+    if tx_keys:
+        pipe = r.pipeline()
+        for key in tx_keys:
+            pipe.hgetall(key)
+        tx_hashes = await pipe.execute()
+
+    edge_hashes: list[dict[str, str]] = []
+    if edge_keys:
+        pipe = r.pipeline()
+        for key in edge_keys:
+            pipe.hgetall(key)
+        edge_hashes = await pipe.execute()
+
+    node_labels: dict[str, str] = {}
+    if node_keys:
+        pipe = r.pipeline()
+        for key in node_keys:
+            pipe.hget(key, "persona")
+        personas = await pipe.execute()
+        for key, persona in zip(node_keys, personas):
+            nid = key.removeprefix("vajra:node:")
+            if persona:
+                node_labels[nid] = persona
+
+    direct_txs: list[dict[str, str]] = []
+    root_tx_ids: set[str] = set()
+    for tx in tx_hashes:
+        if not tx:
+            continue
+        src = tx.get("src_pprt") or tx.get("sender") or ""
+        dst = tx.get("dst_pprt") or tx.get("receiver") or ""
+        if src == resolved_pprt or dst == resolved_pprt:
+            direct_txs.append(tx)
+            tid = tx.get("tx_id") or ""
+            if tid:
+                root_tx_ids.add(tid.split("-H")[0])
+            meta_raw = tx.get("metadata")
+            if meta_raw:
+                try:
+                    meta_obj = json.loads(meta_raw)
+                    if isinstance(meta_obj, dict) and meta_obj.get("cascade_parent"):
+                        root_tx_ids.add(str(meta_obj["cascade_parent"]))
+                except Exception:
+                    pass
+
+    matching_edges: list[dict[str, str]] = []
+    for edge in edge_hashes:
+        if not edge:
+            continue
+        src = edge.get("src_pprt") or ""
+        dst = edge.get("dst_pprt") or ""
+        if src == resolved_pprt or dst == resolved_pprt:
+            matching_edges.append(edge)
+
+    if not node_data and not direct_txs and not matching_edges:
+        raise HTTPException(status_code=404, detail=f"Node {resolved_pprt[:16]}... not found")
+
+    # Include full H1 -> H2 -> H3 cascade chain linked by cascade_parent / root_tx_ids
+    trace_txs: list[dict[str, str]] = []
+    seen_trace_ids: set[str] = set()
+    for tx in tx_hashes:
+        if not tx:
+            continue
+        src = tx.get("src_pprt") or tx.get("sender") or ""
+        dst = tx.get("dst_pprt") or tx.get("receiver") or ""
+        tid = tx.get("tx_id") or ""
+        cascade_parent = None
+        if tx.get("metadata"):
+            try:
+                meta_obj = json.loads(tx["metadata"])
+                if isinstance(meta_obj, dict):
+                    cascade_parent = meta_obj.get("cascade_parent")
+            except Exception:
+                cascade_parent = None
+
+        is_direct = src == resolved_pprt or dst == resolved_pprt
+        is_cascade_sibling = bool(
+            (cascade_parent and str(cascade_parent) in root_tx_ids)
+            or (tid and tid.split("-H")[0] in root_tx_ids)
+        )
+        if not (is_direct or is_cascade_sibling):
+            continue
+        dedup_key = tid or f"{src}->{dst}:{tx.get('timestamp', '')}"
+        if dedup_key in seen_trace_ids:
+            continue
+        seen_trace_ids.add(dedup_key)
+        trace_txs.append(tx)
+
+    def _short(nid: str) -> str:
+        return f"pprt_{nid[:8]}...{nid[-4:]}" if len(nid) > 16 else nid
+
+    transaction_trace: list[dict[str, Any]] = []
+    stored_tx_reasons: list[str] = []
+    for tx in trace_txs:
+        src = tx.get("src_pprt") or tx.get("sender") or ""
+        dst = tx.get("dst_pprt") or tx.get("receiver") or ""
+        hop_raw = tx.get("hop")
+        hop_val = int(hop_raw) if hop_raw is not None and str(hop_raw).isdigit() else 1
+        if dst == resolved_pprt:
+            direction = "INBOUND"
+            counterparty = src
+            counterparty_label = tx.get("sender_label") or node_labels.get(src) or _short(src)
+        elif src == resolved_pprt:
+            direction = "OUTBOUND"
+            counterparty = dst
+            counterparty_label = tx.get("receiver_label") or node_labels.get(dst) or _short(dst)
+        else:
+            direction = "DOWNSTREAM_CASCADE"
+            counterparty = dst
+            counterparty_label = tx.get("receiver_label") or node_labels.get(dst) or _short(dst)
+
+        if tx.get("reasons"):
+            try:
+                parsed_r = json.loads(tx["reasons"])
+                if isinstance(parsed_r, list):
+                    stored_tx_reasons.extend(str(item) for item in parsed_r)
+            except Exception:
+                pass
+
+        transaction_trace.append(
+            {
+                "tx_id": tx.get("tx_id") or "UNTRACKED",
+                "hop": hop_val,
+                "direction": direction,
+                "src_pprt": src,
+                "dst_pprt": dst,
+                "src_label": tx.get("sender_label") or node_labels.get(src) or _short(src),
+                "dst_label": tx.get("receiver_label") or node_labels.get(dst) or _short(dst),
+                "counterparty_pprt": counterparty,
+                "counterparty_label": counterparty_label,
+                "amount": round(float(tx.get("amount") or 0.0), 2),
+                "risk_tier": tx.get("risk_tier") or "LOW",
+                "risk_score": round(float(tx.get("risk_score") or tx.get("taint_score") or 0.0), 4),
+                "timestamp": tx.get("timestamp"),
+            }
+        )
+
+    for edge in matching_edges:
+        etid = edge.get("tx_id") or ""
+        if etid and etid in seen_trace_ids:
+            continue
+        src = edge.get("src_pprt") or ""
+        dst = edge.get("dst_pprt") or ""
+        hop_raw = edge.get("hop")
+        hop_val = int(hop_raw) if hop_raw is not None and str(hop_raw).isdigit() else 1
+        direction = "INBOUND" if dst == resolved_pprt else "OUTBOUND"
+        counterparty = src if direction == "INBOUND" else dst
+        transaction_trace.append(
+            {
+                "tx_id": etid or "EDGE",
+                "hop": hop_val,
+                "direction": direction,
+                "src_pprt": src,
+                "dst_pprt": dst,
+                "src_label": node_labels.get(src) or _short(src),
+                "dst_label": node_labels.get(dst) or _short(dst),
+                "counterparty_pprt": counterparty,
+                "counterparty_label": node_labels.get(counterparty) or _short(counterparty),
+                "amount": round(float(edge.get("amount") or 0.0), 2),
+                "risk_tier": edge.get("risk_tier") or "LOW",
+                "risk_score": round(float(edge.get("risk_score") or edge.get("taint_score") or 0.0), 4),
+                "timestamp": edge.get("timestamp"),
+            }
+        )
+
+    transaction_trace.sort(key=lambda item: (item["timestamp"] or "", item["hop"]))
+
+    taint_score = float(node_data.get("taint") or node_data.get("taint_score") or 0.0)
+    trust_shield = float(node_data.get("trust_shield", 0.0))
+    stored_risk_score = (
+        float(node_data["risk_score"])
+        if node_data.get("risk_score") not in (None, "")
+        else None
+    )
+    effective_score = (
+        stored_risk_score
+        if (trust_shield >= 0.8 and stored_risk_score is not None)
+        else (
+            round(min(0.24, taint_score * 0.3), 4)
+            if trust_shield >= 0.8 and taint_score > 0
+            else round(max(taint_score, stored_risk_score or 0.0), 6)
+        )
+    )
+    rank = {"LOW": 0, "MEDIUM": 1, "HIGH": 2}
+    stored_tier = node_data.get("risk_tier")
+    if trust_shield >= 0.8 and stored_tier not in ("MEDIUM", "HIGH"):
+        risk_tier = "LOW"
+    elif effective_score >= 0.75:
+        risk_tier = "HIGH"
+    elif effective_score >= 0.40:
+        risk_tier = "MEDIUM"
+    else:
+        risk_tier = "LOW"
+
+    if stored_tier in rank and rank[stored_tier] > rank[risk_tier]:
+        if trust_shield < 0.8 or stored_tier in ("MEDIUM", "HIGH"):
+            risk_tier = stored_tier
+
+    mule = await _get_mule_score(r, resolved_pprt)
+    known_mule = bool(mule and mule.get("k"))
+    model_tier = mule["t"] if mule else None
+    if known_mule:
+        risk_tier = "HIGH"
+    elif model_tier and trust_shield < 0.8 and rank[model_tier] > rank[risk_tier]:
+        risk_tier = model_tier
+
+    bank_id, branch_ifsc = _resolve_home_bank(
+        resolved_pprt,
+        bank_id=node_data.get("bank_id"),
+        branch_ifsc=node_data.get("branch_ifsc"),
+    )
+    masked_ifsc = _mask_ifsc(branch_ifsc)
+    inflow_15m = float(node_data.get("inflow_15m", node_data.get("total_received", 0.0)))
+    outflow_15m = float(node_data.get("outflow_15m", node_data.get("total_sent", 0.0)))
+    pass_through_15m_pct = round((outflow_15m / inflow_15m) * 100.0, 2) if inflow_15m > 0 else 0.0
+    out_deg_count = int(await r.scard(_out_edges_key(resolved_pprt)) or 0)
+    cascade_layer = _infer_node_layer(
+        resolved_pprt,
+        node_data,
+        risk_tier=risk_tier,
+        out_deg=out_deg_count,
+        is_known_mule=known_mule,
+    )
+
+    # Active DPIP freezes & alerts
+    raw_alerts = await r.lrange("vajra:dpip:alerts", 0, -1)
+    matching_alerts: list[dict[str, Any]] = []
+    for raw_a in raw_alerts:
+        try:
+            parsed_a = json.loads(raw_a)
+            if resolved_pprt in (
+                parsed_a.get("pprt"),
+                parsed_a.get("entry_pprt"),
+                parsed_a.get("kingpin_pprt"),
+            ):
+                matching_alerts.append(parsed_a)
+        except Exception:
+            continue
+
+    freeze_active = _hold_active(node_data)
+    freeze_reason = node_data.get("freeze_reason") or ""
+    freeze_minutes = node_data.get("freeze_minutes") or "60"
+    freeze_until = node_data.get("hold_until")
+    if freeze_active:
+        freeze_status = (
+            f"ACTIVE_DPIP_DEBIT_FREEZE ({freeze_minutes}m · {freeze_reason or 'mule_risk_hold'})"
+        )
+    elif matching_alerts:
+        freeze_status = f"DPIP_ALERT_ISSUED ({len(matching_alerts)} alert(s))"
+    else:
+        freeze_status = "NONE"
+
+    # Latest SHA-256 audit ledger hash (vajra:audit:*)
+    audit_keys: list[str] = [k async for k in r.scan_iter(match="vajra:audit:*", count=50)]
+    branch_ledger_head: Optional[str] = None
+    last_rev_raw = await r.lindex(AUDIT_REVOCATIONS_KEY, -1)
+    if last_rev_raw:
+        try:
+            branch_ledger_head = str(json.loads(last_rev_raw).get("entry_hash") or "") or None
+        except Exception:
+            branch_ledger_head = None
+    if not branch_ledger_head:
+        for akey in audit_keys:
+            if akey == AUDIT_REVOCATIONS_KEY:
+                continue
+            try:
+                key_type = await r.type(akey)
+                if key_type == "list":
+                    tail = await r.lindex(akey, -1)
+                    if tail:
+                        branch_ledger_head = hashlib.sha256(tail.encode("utf-8")).hexdigest()
+                        break
+                elif key_type == "string":
+                    val = await r.get(akey)
+                    if val:
+                        branch_ledger_head = hashlib.sha256(val.encode("utf-8")).hexdigest()
+                        break
+            except Exception:
+                continue
+
+    # Build explainability drivers from stored reason codes + live telemetry
+    explainability_drivers: list[dict[str, str]] = []
+    seen_driver_codes: set[str] = set()
+
+    def _add_driver(code: str, feature: str, attribution: str, description: str) -> None:
+        if code in seen_driver_codes:
+            return
+        seen_driver_codes.add(code)
+        explainability_drivers.append(
+            {
+                "code": code,
+                "feature": feature,
+                "attribution": attribution,
+                "description": description,
+            }
+        )
+
+    stored_node_reasons: list[str] = []
+    if node_data.get("reason_codes"):
+        try:
+            parsed_nr = json.loads(node_data["reason_codes"])
+            if isinstance(parsed_nr, list):
+                stored_node_reasons = [str(item) for item in parsed_nr]
+        except Exception:
+            pass
+
+    for code in [*stored_node_reasons, *stored_tx_reasons]:
+        meta_entry = _EDD_DRIVER_CATALOG.get(code)
+        if meta_entry:
+            _add_driver(code, meta_entry[0], meta_entry[1], meta_entry[2])
+        else:
+            _add_driver(code, code.replace("_", " ").title(), risk_tier, f"Risk signal triggered: {code}")
+
+    if pass_through_15m_pct >= 70.0 and trust_shield < 0.8:
+        _add_driver(
+            "HIGH_PASSTHROUGH_VELOCITY_15M",
+            "15m Pass-Through Velocity",
+            "HIGH",
+            f"15m outflow/inflow ratio is {pass_through_15m_pct:.1f}% (₹{outflow_15m:,.0f} / ₹{inflow_15m:,.0f}), matching rapid mule layering.",
+        )
+
+    hop_numbers = sorted({int(t["hop"]) for t in transaction_trace if isinstance(t.get("hop"), int)})
+    if (cascade_layer is not None and cascade_layer >= 1) or len(hop_numbers) > 1:
+        hop_span = " -> ".join(f"H{h}" for h in hop_numbers) if hop_numbers else f"L{cascade_layer or 1}"
+        _add_driver(
+            "MULTI_HOP_MULE_CASCADE_LAYERING",
+            "Multi-Hop Mule Cascade Layering",
+            "HIGH" if risk_tier == "HIGH" else "MEDIUM",
+            f"Account sits at cascade layer L{cascade_layer if cascade_layer is not None else 1} ({hop_span} trace across {len(transaction_trace)} edge(s)).",
+        )
+
+    dev_count = int(float(node_data.get("device_account_count") or 1))
+    if dev_count >= 2 or node_data.get("live_ring"):
+        _add_driver(
+            "SHARED_DEVICE_RENTED_MULE",
+            "Shared Device / Ring Proximity",
+            "HIGH" if dev_count >= 3 or node_data.get("live_ring") else "MEDIUM",
+            f"Device shared across {dev_count} account(s){' · active live ring linked' if node_data.get('live_ring') else ''}.",
+        )
+
+    if taint_score >= 0.40 and trust_shield < 0.8:
+        _add_driver(
+            "CROSS_BANK_TAINT_EXPOSURE",
+            "Cross-Bank PPRT Graph Taint (γ=0.75)",
+            "HIGH" if taint_score >= 0.75 else "MEDIUM",
+            f"Graph taint score {taint_score:.2f} propagated across bank boundaries via pseudonymous PPRT.",
+        )
+
+    if mule is not None:
+        _add_driver(
+            "BANK_FLAGGED_MULE_ACCOUNT" if known_mule else f"MULE_MODEL_{model_tier or 'LOW'}",
+            "RBIH MuleHunter.ai / Calibrated Model",
+            model_tier or "LOW",
+            "; ".join(mule.get("reasons") or []) or f"RBIH model tier {model_tier} (p={mule['score']:.2f}).",
+        )
+
+    if not explainability_drivers:
+        _add_driver(
+            "LOW_VELOCITY_ESTABLISHED_COUNTERPARTY",
+            "Baseline Behavioral Telemetry",
+            "LOW",
+            "No adverse pass-through velocity, shared-device, or cross-bank mule taint signals detected.",
+        )
+
+    generated_at = datetime.now(timezone.utc).isoformat()
+    audit_payload = {
+        "prev_hash": branch_ledger_head or ("0" * 64),
+        "pprt": resolved_pprt,
+        "risk_tier": risk_tier,
+        "risk_score": f"{effective_score:.6f}",
+        "trace_ids": ",".join(t["tx_id"] for t in transaction_trace),
+        "generated_at": generated_at,
+    }
+    sha256_chain_head = _compute_audit_entry_hash(audit_payload)
+    report_id = f"EDD-2026-{sha256_chain_head[:8].upper()}"
+
+    if risk_tier == "HIGH":
+        recommended_action = "Maintain 120m DPIP Debit Freeze & File STR / EDD Review"
+    elif risk_tier == "MEDIUM":
+        recommended_action = "Enhanced Monitoring"
+    else:
+        recommended_action = "Clear"
+
+    return {
+        "report_id": report_id,
+        "generated_at": generated_at,
+        "regulatory_alignment": "RBIH MuleHunter.ai Explainability / RBI MRM 2026",
+        "subject": {
+            "pprt": resolved_pprt,
+            "label": node_data.get("persona") or _short(resolved_pprt),
+            "bank": bank_id,
+            "masked_ifsc": masked_ifsc,
+            "cascade_layer": cascade_layer,
+            "risk_score": round(effective_score, 4),
+            "risk_tier": risk_tier,
+            "taint_score": round(taint_score, 4),
+            "pass_through_15m_pct": pass_through_15m_pct,
+            "freeze_status": freeze_status,
+            "freeze_until": freeze_until,
+            "dpip_alerts_count": len(matching_alerts),
+        },
+        "explainability_drivers": explainability_drivers,
+        "transaction_trace": transaction_trace,
+        "audit_proof": {
+            "sha256_chain_head": sha256_chain_head,
+            "branch_ledger_head": branch_ledger_head,
+            "privacy_guarantee": "RFC 9497 Blind OPRF — Zero Raw PII Exposed",
+            "recommended_compliance_action": recommended_action,
+        },
+    }
+
+
 @app.get("/v1/stream/events")
 async def stream_events(
     request: Request,

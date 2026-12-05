@@ -4,6 +4,7 @@ import type {
   CascadeStatusResponse,
   DpipNotifyBankRequest,
   DpipNotifyBankResponse,
+  EddReportResponse,
   GraphSnapshotResponse,
   GraphViewMode,
   HealthResponse,
@@ -80,6 +81,164 @@ export async function checkBackendHealth(options?: {
     clearTimeout(timer);
     options?.signal?.removeEventListener("abort", onExternalAbort);
   }
+}
+
+async function computeSha256Hex(input: string): Promise<string> {
+  if (typeof crypto !== "undefined" && crypto.subtle) {
+    const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
+    return Array.from(new Uint8Array(buf))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  }
+  let h = 0;
+  for (let i = 0; i < input.length; i++) {
+    h = (h * 31 + input.charCodeAt(i)) >>> 0;
+  }
+  return h.toString(16).padStart(64, "0");
+}
+
+export interface EddFallbackInput {
+  pprt: string;
+  label: string;
+  bankId?: string | null;
+  maskedBranchIfsc?: string | null;
+  cascadeLayer?: number | null;
+  riskScore: number | null;
+  riskTier: "LOW" | "MEDIUM" | "HIGH" | "UNKNOWN";
+  taintScore: number | null;
+  passthrough15m: number | null;
+  held?: boolean;
+  reasonCodes?: string[];
+  trace?: EddReportResponse["transaction_trace"];
+}
+
+export async function buildFallbackEddReport(input: EddFallbackInput): Promise<EddReportResponse> {
+  const generatedAt = new Date().toISOString();
+  const score = input.riskScore ?? input.taintScore ?? 0;
+  const taint = input.taintScore ?? score;
+  const passThroughPct =
+    typeof input.passthrough15m === "number" ? Math.round(input.passthrough15m * 10000) / 100 : 0;
+  const tier = input.riskTier === "UNKNOWN" ? "LOW" : input.riskTier;
+  const trace = input.trace ?? [];
+  const digest = await computeSha256Hex(
+    JSON.stringify({
+      pprt: input.pprt,
+      tier,
+      score,
+      generatedAt,
+      traceIds: trace.map((t) => t.tx_id),
+    })
+  );
+
+  const drivers: EddReportResponse["explainability_drivers"] = (input.reasonCodes ?? []).map(
+    (code) => ({
+      code,
+      feature: code.replace(/_/g, " "),
+      attribution: tier,
+      description: `Signal captured in active command-centre session (${code}).`,
+    })
+  );
+  if (passThroughPct >= 70) {
+    drivers.push({
+      code: "HIGH_PASSTHROUGH_VELOCITY_15M",
+      feature: "15m Pass-Through Velocity",
+      attribution: "HIGH",
+      description: `15-minute pass-through ratio is ${passThroughPct.toFixed(1)}%.`,
+    });
+  }
+  if (drivers.length === 0) {
+    drivers.push({
+      code: "BASELINE_GRAPH_TELEMETRY",
+      feature: "Behavioral Graph Telemetry",
+      attribution: tier,
+      description: `Derived from local dashboard state (score=${score.toFixed(2)}, taint=${taint.toFixed(2)}).`,
+    });
+  }
+
+  return {
+    report_id: `EDD-2026-${digest.slice(0, 8).toUpperCase()}`,
+    generated_at: generatedAt,
+    regulatory_alignment: "RBIH MuleHunter.ai Explainability / RBI MRM 2026",
+    subject: {
+      pprt: input.pprt,
+      label: input.label,
+      bank: input.bankId || "DPIP",
+      masked_ifsc: input.maskedBranchIfsc || "DPIP****0000",
+      cascade_layer: input.cascadeLayer ?? null,
+      risk_score: Number(score.toFixed(4)),
+      risk_tier: tier,
+      taint_score: Number(taint.toFixed(4)),
+      pass_through_15m_pct: passThroughPct,
+      freeze_status: input.held ? "ACTIVE_DPIP_DEBIT_FREEZE" : "NONE",
+    },
+    explainability_drivers: drivers,
+    transaction_trace: trace,
+    audit_proof: {
+      sha256_chain_head: digest,
+      privacy_guarantee: "RFC 9497 Blind OPRF — Zero Raw PII Exposed",
+      recommended_compliance_action:
+        tier === "HIGH"
+          ? "Maintain 120m DPIP Debit Freeze & File STR / EDD Review"
+          : tier === "MEDIUM"
+            ? "Enhanced Monitoring"
+            : "Clear",
+    },
+  };
+}
+
+/**
+ * Fetches GET /v1/node/{pprt}/edd-report with an automatic client-side fallback when offline or in mock mode.
+ */
+export async function fetchNodeEddReport(
+  pprt: string,
+  mode: ApiMode = getApiMode(),
+  fallback?: EddFallbackInput,
+  options?: { timeoutMs?: number; signal?: AbortSignal }
+): Promise<{ report: EddReportResponse; fromFallback: boolean }> {
+  if (mode === "live") {
+    const baseUrl = getApiBaseUrl();
+    const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const onExternalAbort = () => controller.abort();
+    options?.signal?.addEventListener("abort", onExternalAbort, { once: true });
+
+    try {
+      const res = await fetch(
+        `${baseUrl}/v1/node/${encodeURIComponent(pprt)}/edd-report`,
+        {
+          method: "GET",
+          signal: controller.signal,
+        }
+      );
+      if (res.ok) {
+        return {
+          report: (await res.json()) as EddReportResponse,
+          fromFallback: false,
+        };
+      }
+      if (!fallback) {
+        throw new ApiRequestError({
+          message: `Backend returned HTTP ${res.status} on /v1/node/${pprt}/edd-report`,
+          status: res.status,
+          endpoint: `/v1/node/${pprt}/edd-report`,
+        });
+      }
+    } catch (err) {
+      if (!fallback) throw err;
+    } finally {
+      clearTimeout(timer);
+      options?.signal?.removeEventListener("abort", onExternalAbort);
+    }
+  }
+
+  if (fallback) {
+    return {
+      report: await buildFallbackEddReport(fallback),
+      fromFallback: true,
+    };
+  }
+  throw new Error("No EDD report data available for selected node.");
 }
 
 /**
@@ -208,6 +367,164 @@ export async function fetchCascadeMode(
     clearTimeout(timer);
     options?.signal?.removeEventListener("abort", onExternalAbort);
   }
+}
+
+async function computeSha256Hex(input: string): Promise<string> {
+  if (typeof crypto !== "undefined" && crypto.subtle) {
+    const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
+    return Array.from(new Uint8Array(buf))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  }
+  let h = 0;
+  for (let i = 0; i < input.length; i++) {
+    h = (h * 31 + input.charCodeAt(i)) >>> 0;
+  }
+  return h.toString(16).padStart(64, "0");
+}
+
+export interface EddFallbackInput {
+  pprt: string;
+  label: string;
+  bankId?: string | null;
+  maskedBranchIfsc?: string | null;
+  cascadeLayer?: number | null;
+  riskScore: number | null;
+  riskTier: "LOW" | "MEDIUM" | "HIGH" | "UNKNOWN";
+  taintScore: number | null;
+  passthrough15m: number | null;
+  held?: boolean;
+  reasonCodes?: string[];
+  trace?: EddReportResponse["transaction_trace"];
+}
+
+export async function buildFallbackEddReport(input: EddFallbackInput): Promise<EddReportResponse> {
+  const generatedAt = new Date().toISOString();
+  const score = input.riskScore ?? input.taintScore ?? 0;
+  const taint = input.taintScore ?? score;
+  const passThroughPct =
+    typeof input.passthrough15m === "number" ? Math.round(input.passthrough15m * 10000) / 100 : 0;
+  const tier = input.riskTier === "UNKNOWN" ? "LOW" : input.riskTier;
+  const trace = input.trace ?? [];
+  const digest = await computeSha256Hex(
+    JSON.stringify({
+      pprt: input.pprt,
+      tier,
+      score,
+      generatedAt,
+      traceIds: trace.map((t) => t.tx_id),
+    })
+  );
+
+  const drivers: EddReportResponse["explainability_drivers"] = (input.reasonCodes ?? []).map(
+    (code) => ({
+      code,
+      feature: code.replace(/_/g, " "),
+      attribution: tier,
+      description: `Signal captured in active command-centre session (${code}).`,
+    })
+  );
+  if (passThroughPct >= 70) {
+    drivers.push({
+      code: "HIGH_PASSTHROUGH_VELOCITY_15M",
+      feature: "15m Pass-Through Velocity",
+      attribution: "HIGH",
+      description: `15-minute pass-through ratio is ${passThroughPct.toFixed(1)}%.`,
+    });
+  }
+  if (drivers.length === 0) {
+    drivers.push({
+      code: "BASELINE_GRAPH_TELEMETRY",
+      feature: "Behavioral Graph Telemetry",
+      attribution: tier,
+      description: `Derived from local dashboard state (score=${score.toFixed(2)}, taint=${taint.toFixed(2)}).`,
+    });
+  }
+
+  return {
+    report_id: `EDD-2026-${digest.slice(0, 8).toUpperCase()}`,
+    generated_at: generatedAt,
+    regulatory_alignment: "RBIH MuleHunter.ai Explainability / RBI MRM 2026",
+    subject: {
+      pprt: input.pprt,
+      label: input.label,
+      bank: input.bankId || "DPIP",
+      masked_ifsc: input.maskedBranchIfsc || "DPIP****0000",
+      cascade_layer: input.cascadeLayer ?? null,
+      risk_score: Number(score.toFixed(4)),
+      risk_tier: tier,
+      taint_score: Number(taint.toFixed(4)),
+      pass_through_15m_pct: passThroughPct,
+      freeze_status: input.held ? "ACTIVE_DPIP_DEBIT_FREEZE" : "NONE",
+    },
+    explainability_drivers: drivers,
+    transaction_trace: trace,
+    audit_proof: {
+      sha256_chain_head: digest,
+      privacy_guarantee: "RFC 9497 Blind OPRF — Zero Raw PII Exposed",
+      recommended_compliance_action:
+        tier === "HIGH"
+          ? "Maintain 120m DPIP Debit Freeze & File STR / EDD Review"
+          : tier === "MEDIUM"
+            ? "Enhanced Monitoring"
+            : "Clear",
+    },
+  };
+}
+
+/**
+ * Fetches GET /v1/node/{pprt}/edd-report with an automatic client-side fallback when offline or in mock mode.
+ */
+export async function fetchNodeEddReport(
+  pprt: string,
+  mode: ApiMode = getApiMode(),
+  fallback?: EddFallbackInput,
+  options?: { timeoutMs?: number; signal?: AbortSignal }
+): Promise<{ report: EddReportResponse; fromFallback: boolean }> {
+  if (mode === "live") {
+    const baseUrl = getApiBaseUrl();
+    const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const onExternalAbort = () => controller.abort();
+    options?.signal?.addEventListener("abort", onExternalAbort, { once: true });
+
+    try {
+      const res = await fetch(
+        `${baseUrl}/v1/node/${encodeURIComponent(pprt)}/edd-report`,
+        {
+          method: "GET",
+          signal: controller.signal,
+        }
+      );
+      if (res.ok) {
+        return {
+          report: (await res.json()) as EddReportResponse,
+          fromFallback: false,
+        };
+      }
+      if (!fallback) {
+        throw new ApiRequestError({
+          message: `Backend returned HTTP ${res.status} on /v1/node/${pprt}/edd-report`,
+          status: res.status,
+          endpoint: `/v1/node/${pprt}/edd-report`,
+        });
+      }
+    } catch (err) {
+      if (!fallback) throw err;
+    } finally {
+      clearTimeout(timer);
+      options?.signal?.removeEventListener("abort", onExternalAbort);
+    }
+  }
+
+  if (fallback) {
+    return {
+      report: await buildFallbackEddReport(fallback),
+      fromFallback: true,
+    };
+  }
+  throw new Error("No EDD report data available for selected node.");
 }
 
 /**
@@ -590,5 +907,163 @@ export async function fetchGraphSnapshot(
     clearTimeout(timer);
     options?.signal?.removeEventListener("abort", onExternalAbort);
   }
+}
+
+async function computeSha256Hex(input: string): Promise<string> {
+  if (typeof crypto !== "undefined" && crypto.subtle) {
+    const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
+    return Array.from(new Uint8Array(buf))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  }
+  let h = 0;
+  for (let i = 0; i < input.length; i++) {
+    h = (h * 31 + input.charCodeAt(i)) >>> 0;
+  }
+  return h.toString(16).padStart(64, "0");
+}
+
+export interface EddFallbackInput {
+  pprt: string;
+  label: string;
+  bankId?: string | null;
+  maskedBranchIfsc?: string | null;
+  cascadeLayer?: number | null;
+  riskScore: number | null;
+  riskTier: "LOW" | "MEDIUM" | "HIGH" | "UNKNOWN";
+  taintScore: number | null;
+  passthrough15m: number | null;
+  held?: boolean;
+  reasonCodes?: string[];
+  trace?: EddReportResponse["transaction_trace"];
+}
+
+export async function buildFallbackEddReport(input: EddFallbackInput): Promise<EddReportResponse> {
+  const generatedAt = new Date().toISOString();
+  const score = input.riskScore ?? input.taintScore ?? 0;
+  const taint = input.taintScore ?? score;
+  const passThroughPct =
+    typeof input.passthrough15m === "number" ? Math.round(input.passthrough15m * 10000) / 100 : 0;
+  const tier = input.riskTier === "UNKNOWN" ? "LOW" : input.riskTier;
+  const trace = input.trace ?? [];
+  const digest = await computeSha256Hex(
+    JSON.stringify({
+      pprt: input.pprt,
+      tier,
+      score,
+      generatedAt,
+      traceIds: trace.map((t) => t.tx_id),
+    })
+  );
+
+  const drivers: EddReportResponse["explainability_drivers"] = (input.reasonCodes ?? []).map(
+    (code) => ({
+      code,
+      feature: code.replace(/_/g, " "),
+      attribution: tier,
+      description: `Signal captured in active command-centre session (${code}).`,
+    })
+  );
+  if (passThroughPct >= 70) {
+    drivers.push({
+      code: "HIGH_PASSTHROUGH_VELOCITY_15M",
+      feature: "15m Pass-Through Velocity",
+      attribution: "HIGH",
+      description: `15-minute pass-through ratio is ${passThroughPct.toFixed(1)}%.`,
+    });
+  }
+  if (drivers.length === 0) {
+    drivers.push({
+      code: "BASELINE_GRAPH_TELEMETRY",
+      feature: "Behavioral Graph Telemetry",
+      attribution: tier,
+      description: `Derived from local dashboard state (score=${score.toFixed(2)}, taint=${taint.toFixed(2)}).`,
+    });
+  }
+
+  return {
+    report_id: `EDD-2026-${digest.slice(0, 8).toUpperCase()}`,
+    generated_at: generatedAt,
+    regulatory_alignment: "RBIH MuleHunter.ai Explainability / RBI MRM 2026",
+    subject: {
+      pprt: input.pprt,
+      label: input.label,
+      bank: input.bankId || "DPIP",
+      masked_ifsc: input.maskedBranchIfsc || "DPIP****0000",
+      cascade_layer: input.cascadeLayer ?? null,
+      risk_score: Number(score.toFixed(4)),
+      risk_tier: tier,
+      taint_score: Number(taint.toFixed(4)),
+      pass_through_15m_pct: passThroughPct,
+      freeze_status: input.held ? "ACTIVE_DPIP_DEBIT_FREEZE" : "NONE",
+    },
+    explainability_drivers: drivers,
+    transaction_trace: trace,
+    audit_proof: {
+      sha256_chain_head: digest,
+      privacy_guarantee: "RFC 9497 Blind OPRF — Zero Raw PII Exposed",
+      recommended_compliance_action:
+        tier === "HIGH"
+          ? "Maintain 120m DPIP Debit Freeze & File STR / EDD Review"
+          : tier === "MEDIUM"
+            ? "Enhanced Monitoring"
+            : "Clear",
+    },
+  };
+}
+
+/**
+ * Fetches GET /v1/node/{pprt}/edd-report with an automatic client-side fallback when offline or in mock mode.
+ */
+export async function fetchNodeEddReport(
+  pprt: string,
+  mode: ApiMode = getApiMode(),
+  fallback?: EddFallbackInput,
+  options?: { timeoutMs?: number; signal?: AbortSignal }
+): Promise<{ report: EddReportResponse; fromFallback: boolean }> {
+  if (mode === "live") {
+    const baseUrl = getApiBaseUrl();
+    const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const onExternalAbort = () => controller.abort();
+    options?.signal?.addEventListener("abort", onExternalAbort, { once: true });
+
+    try {
+      const res = await fetch(
+        `${baseUrl}/v1/node/${encodeURIComponent(pprt)}/edd-report`,
+        {
+          method: "GET",
+          signal: controller.signal,
+        }
+      );
+      if (res.ok) {
+        return {
+          report: (await res.json()) as EddReportResponse,
+          fromFallback: false,
+        };
+      }
+      if (!fallback) {
+        throw new ApiRequestError({
+          message: `Backend returned HTTP ${res.status} on /v1/node/${pprt}/edd-report`,
+          status: res.status,
+          endpoint: `/v1/node/${pprt}/edd-report`,
+        });
+      }
+    } catch (err) {
+      if (!fallback) throw err;
+    } finally {
+      clearTimeout(timer);
+      options?.signal?.removeEventListener("abort", onExternalAbort);
+    }
+  }
+
+  if (fallback) {
+    return {
+      report: await buildFallbackEddReport(fallback),
+      fromFallback: true,
+    };
+  }
+  throw new Error("No EDD report data available for selected node.");
 }
 

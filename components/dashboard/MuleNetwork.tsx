@@ -2,12 +2,29 @@
 
 import dynamic from "next/dynamic";
 import { createElement, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ZoomIn, ZoomOut, Maximize2, RotateCcw, ShieldAlert, CheckCircle2, Lock } from "lucide-react";
-import { getApiMode, notifyHomeBank } from "@/lib/api";
+import {
+  ZoomIn,
+  ZoomOut,
+  Maximize2,
+  RotateCcw,
+  ShieldAlert,
+  CheckCircle2,
+  Lock,
+  FileText,
+  Download,
+  Printer,
+  X,
+} from "lucide-react";
+import { fetchNodeEddReport, getApiMode, notifyHomeBank } from "@/lib/api";
 import { formatInr } from "@/lib/utils";
 import { computeFlowColumns, resolveCascadeLayer, type MuleViewSummary } from "@/lib/mule-view";
 import { PprtDirectorySearch } from "./PprtDirectorySearch";
-import type { GraphViewMode, LiveRing, RiskTier } from "@/types/api";
+import type {
+  EddReportResponse,
+  GraphViewMode,
+  LiveRing,
+  RiskTier,
+} from "@/types/api";
 
 const ForceGraph2D = dynamic(() => import("react-force-graph-2d"), {
   ssr: false,
@@ -333,6 +350,130 @@ function endpointId(endpoint: unknown) {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type ForceGraphRef = any;
 
+function escapeHtml(value: unknown): string {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function openPrintableEddDossier(report: EddReportResponse): boolean {
+  if (typeof window === "undefined") return false;
+  const win = window.open("", "_blank", "noopener,noreferrer,width=920,height=840");
+  if (!win) return false;
+  const s = report.subject;
+  const driverRows = report.explainability_drivers
+    .map(
+      (d) => `
+        <tr>
+          <td style="font-family:monospace;font-size:11px;">${escapeHtml(d.code)}</td>
+          <td style="font-weight:600;">${escapeHtml(d.feature)}</td>
+          <td><span class="tier tier-${escapeHtml(d.attribution)}">${escapeHtml(d.attribution)}</span></td>
+          <td>${escapeHtml(d.description)}</td>
+        </tr>`
+    )
+    .join("");
+  const traceRows =
+    report.transaction_trace.length > 0
+      ? report.transaction_trace
+          .map(
+            (t) => `
+          <tr>
+            <td style="font-family:monospace;font-size:11px;">${escapeHtml(t.tx_id)}</td>
+            <td>H${escapeHtml(t.hop)}</td>
+            <td>${escapeHtml(t.direction)}</td>
+            <td style="font-family:monospace;font-size:11px;">${escapeHtml(t.counterparty_label || t.counterparty_pprt)}</td>
+            <td style="text-align:right;font-weight:600;">₹${escapeHtml(formatInr(t.amount))}</td>
+            <td><span class="tier tier-${escapeHtml(t.risk_tier)}">${escapeHtml(t.risk_tier)}</span></td>
+            <td style="font-family:monospace;font-size:11px;">${escapeHtml(t.timestamp || "—")}</td>
+          </tr>`
+          )
+          .join("")
+      : `<tr><td colspan="7" style="text-align:center;color:#64748b;">No recorded cascade/ledger edges yet</td></tr>`;
+
+  const html = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>VajraSense EDD Dossier - ${escapeHtml(report.report_id)}</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #0f172a; margin: 28px; line-height: 1.45; }
+    .header { display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 2px solid #0f172a; padding-bottom: 14px; margin-bottom: 18px; }
+    .title { font-size: 20px; font-weight: 700; margin: 0; }
+    .subtitle { font-size: 12px; color: #475569; margin-top: 4px; }
+    .meta { text-align: right; font-size: 12px; }
+    .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 18px; background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 8px; padding: 14px; margin-bottom: 18px; font-size: 12px; }
+    .k { color: #475569; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; }
+    .v { font-weight: 600; word-break: break-all; }
+    h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.05em; color: #334155; margin: 18px 0 8px; border-bottom: 1px solid #e2e8f0; padding-bottom: 4px; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; margin-bottom: 14px; }
+    th, td { border: 1px solid #e2e8f0; padding: 7px 9px; text-align: left; vertical-align: top; }
+    th { background: #f1f5f9; font-size: 11px; color: #334155; }
+    .tier { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 10px; font-weight: 700; }
+    .tier-HIGH { background: #fee2e2; color: #b91c1c; }
+    .tier-MEDIUM { background: #fef3c7; color: #b45309; }
+    .tier-LOW { background: #dcfce7; color: #15803d; }
+    .proof { background: #0f172a; color: #f8fafc; border-radius: 8px; padding: 14px; font-size: 12px; }
+    .proof code { color: #5eead4; word-break: break-all; }
+    @media print { .no-print { display: none; } body { margin: 12px; } }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div>
+      <div class="title">VajraSense — Enhanced Due Diligence (EDD) Evidence Packet</div>
+      <div class="subtitle">${escapeHtml(report.regulatory_alignment)}</div>
+    </div>
+    <div class="meta">
+      <div><strong>Report ID:</strong> ${escapeHtml(report.report_id)}</div>
+      <div><strong>Generated:</strong> ${escapeHtml(report.generated_at)}</div>
+    </div>
+  </div>
+  <div class="grid">
+    <div><div class="k">Subject Label</div><div class="v">${escapeHtml(s.label)}</div></div>
+    <div><div class="k">Risk Score / Tier</div><div class="v">${escapeHtml(s.risk_score.toFixed(2))} (<span class="tier tier-${escapeHtml(s.risk_tier)}">${escapeHtml(s.risk_tier)}</span>)</div></div>
+    <div><div class="k">Home Bank / Masked IFSC</div><div class="v">${escapeHtml(s.bank)} (${escapeHtml(s.masked_ifsc)})</div></div>
+    <div><div class="k">Freeze Status</div><div class="v">${escapeHtml(s.freeze_status)}</div></div>
+    <div><div class="k">15m Pass-Through Velocity</div><div class="v">${escapeHtml(s.pass_through_15m_pct.toFixed(1))}% · Taint ${escapeHtml(s.taint_score.toFixed(2))}</div></div>
+    <div><div class="k">Cascade Layer</div><div class="v">${s.cascade_layer !== null ? `Layer L${escapeHtml(s.cascade_layer)}` : "Unassigned"}</div></div>
+    <div style="grid-column:span 2;"><div class="k">Pseudonymous OPRF PPRT</div><div class="v" style="font-family:monospace;font-size:11px;">${escapeHtml(s.pprt)}</div></div>
+  </div>
+  <h2>Explainability Drivers (Model Risk Attribution)</h2>
+  <table>
+    <thead><tr><th>Reason Code</th><th>Feature</th><th>Attribution</th><th>Evidence</th></tr></thead>
+    <tbody>${driverRows}</tbody>
+  </table>
+  <h2>Chronological Transaction &amp; Cascade Trace</h2>
+  <table>
+    <thead><tr><th>Tx ID</th><th>Hop</th><th>Direction</th><th>Counterparty</th><th style="text-align:right;">Amount</th><th>Tier</th><th>Timestamp</th></tr></thead>
+    <tbody>${traceRows}</tbody>
+  </table>
+  <div class="proof">
+    <div><strong>Audit SHA-256 Chain Head:</strong> <code>${escapeHtml(report.audit_proof.sha256_chain_head)}</code></div>
+    <div style="margin-top:6px;"><strong>Privacy Guarantee:</strong> ${escapeHtml(report.audit_proof.privacy_guarantee)}</div>
+    <div style="margin-top:6px;"><strong>Recommended Compliance Action:</strong> ${escapeHtml(report.audit_proof.recommended_compliance_action)}</div>
+  </div>
+  <div class="no-print" style="margin-top:16px;">
+    <button onclick="window.print()" style="padding:8px 16px;font-weight:600;cursor:pointer;">Print / Save as PDF</button>
+  </div>
+</body>
+</html>`;
+  win.document.open();
+  win.document.write(html);
+  win.document.close();
+  setTimeout(() => {
+    try {
+      win.focus();
+      win.print();
+    } catch {
+      // User can still trigger print directly inside the dossier window
+    }
+  }, 200);
+  return true;
+}
+
 export function MuleNetwork({
   nodes,
   links,
@@ -362,6 +503,10 @@ export function MuleNetwork({
   );
   const [notifyingBank, setNotifyingBank] = useState(false);
   const [notifyStatusByNode, setNotifyStatusByNode] = useState<Record<string, string>>({});
+  const [loadingEddReport, setLoadingEddReport] = useState(false);
+  const [eddReport, setEddReport] = useState<EddReportResponse | null>(null);
+  const [eddFromFallback, setEddFromFallback] = useState(false);
+  const [eddError, setEddError] = useState<string | null>(null);
 
   const selectedNode = useMemo<GraphNode | null>(() => {
     if (nodes.length === 0) return null;
@@ -945,6 +1090,77 @@ export function MuleNetwork({
                 <span className="truncate">{notifyStatusByNode[selectedNode.id]}</span>
               </div>
             )}
+
+            <button
+              type="button"
+              disabled={loadingEddReport}
+              onClick={async () => {
+                if (!selectedNode || loadingEddReport) return;
+                setLoadingEddReport(true);
+                setEddError(null);
+                try {
+                  const localTrace = links
+                    .filter((l) => l.source === selectedNode.id || l.target === selectedNode.id)
+                    .map((l, idx) => {
+                      const inbound = l.target === selectedNode.id;
+                      const cp = inbound ? l.source : l.target;
+                      const cpNode = nodes.find((item) => item.id === cp);
+                      return {
+                        tx_id: l.txId || `EDGE-${idx + 1}`,
+                        hop: typeof l.hop === "number" ? l.hop : 1,
+                        direction: (inbound ? "INBOUND" : "OUTBOUND") as "INBOUND" | "OUTBOUND",
+                        src_pprt: l.source,
+                        dst_pprt: l.target,
+                        counterparty_pprt: cp,
+                        counterparty_label: cpNode?.label ?? cp,
+                        amount: l.amount,
+                        risk_tier: getLinkTier(l),
+                        risk_score: l.riskScore ?? 0,
+                        timestamp: null,
+                      };
+                    });
+                  const { report, fromFallback } = await fetchNodeEddReport(
+                    selectedNode.id,
+                    getApiMode(),
+                    {
+                      pprt: selectedNode.id,
+                      label: selectedNode.label,
+                      bankId: selectedNode.bankId,
+                      maskedBranchIfsc: selectedNode.maskedBranchIfsc,
+                      cascadeLayer: selectedLayer ?? resolveCascadeLayer(selectedNode, links) ?? null,
+                      riskScore: selectedNode.riskScore,
+                      riskTier: selectedNode.riskTier,
+                      taintScore: selectedNode.taintScore,
+                      passthrough15m: selectedNode.passthrough15m,
+                      held: selectedNode.held,
+                      reasonCodes: selectedNode.reasonCodes,
+                      trace: localTrace,
+                    }
+                  );
+                  setEddReport(report);
+                  setEddFromFallback(fromFallback);
+                } catch (err) {
+                  setEddError(
+                    err instanceof Error ? err.message : "Failed to generate EDD report."
+                  );
+                } finally {
+                  setLoadingEddReport(false);
+                }
+              }}
+              className="mt-2 w-full py-2 px-3 rounded-lg bg-[#111C2E] hover:bg-[#192840] border border-slate-700 hover:border-[#00D4AA]/60 text-[#E2E8F0] text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
+            >
+              <FileText className="w-3.5 h-3.5 text-[#00D4AA]" />
+              <span>
+                {loadingEddReport
+                  ? "Compiling EDD Dossier..."
+                  : "Download EDD Evidence Packet"}
+              </span>
+            </button>
+            {eddError && (
+              <div className="mt-2 px-2.5 py-1.5 rounded-lg bg-[#FF4757]/10 border border-[#FF4757]/30 text-[11px] text-[#FF4757]">
+                {eddError}
+              </div>
+            )}
           </div>
 
           <div>
@@ -988,6 +1204,201 @@ export function MuleNetwork({
         </>
         )}
       </div>
+
+      {eddReport && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="EDD Compliance Dossier"
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-3xl max-h-[90vh] overflow-y-auto rounded-xl bg-[#0B1120] border border-slate-700 text-slate-100 shadow-2xl">
+            <div className="sticky top-0 z-10 bg-[#0B1120]/95 backdrop-blur border-b border-slate-800 px-5 py-3.5 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-sm font-semibold text-white flex items-center gap-2">
+                  <FileText className="w-4 h-4 text-[#00D4AA]" />
+                  <span>EDD Compliance Dossier · {eddReport.report_id}</span>
+                  {eddFromFallback && (
+                    <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 text-[10px]">
+                      Offline Snapshot
+                    </span>
+                  )}
+                </div>
+                <div className="text-[11px] text-slate-400">
+                  {eddReport.regulatory_alignment} · Generated {eddReport.generated_at}
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const opened = openPrintableEddDossier(eddReport);
+                    if (!opened && typeof window !== "undefined") {
+                      window.print();
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-[#00D4AA]/15 hover:bg-[#00D4AA]/25 border border-[#00D4AA]/50 text-[#00D4AA] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>Print / Save as PDF</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const blob = new Blob([JSON.stringify(eddReport, null, 2)], {
+                      type: "application/json",
+                    });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement("a");
+                    a.href = url;
+                    a.download = `vajrasense-edd-${eddReport.report_id}.json`;
+                    document.body.appendChild(a);
+                    a.click();
+                    a.remove();
+                    URL.revokeObjectURL(url);
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-100 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Download JSON Packet</span>
+                </button>
+                <button
+                  type="button"
+                  aria-label="Close EDD dossier"
+                  onClick={() => setEddReport(null)}
+                  className="p-1.5 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-white cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            <div className="p-5 space-y-5 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3.5 rounded-lg bg-[#080D18] border border-slate-800">
+                <div>
+                  <div className="text-[10px] uppercase tracking-wider text-slate-400">Subject</div>
+                  <div className="font-semibold text-white mt-0.5">{eddReport.subject.label}</div>
+                </div>
+                <div>
+                  <div className="text-[10px] uppercase tracking-wider text-slate-400">
+                    Risk Score / Tier
+                  </div>
+                  <div className="font-mono font-semibold text-white mt-0.5">
+                    {eddReport.subject.risk_score.toFixed(2)} ({eddReport.subject.risk_tier}) · Taint{" "}
+                    {eddReport.subject.taint_score.toFixed(2)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] uppercase tracking-wider text-slate-400">
+                    Home Bank / Masked IFSC
+                  </div>
+                  <div className="font-mono text-slate-200 mt-0.5">
+                    {eddReport.subject.bank} ({eddReport.subject.masked_ifsc})
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] uppercase tracking-wider text-slate-400">
+                    Freeze &amp; Velocity
+                  </div>
+                  <div className="font-mono text-slate-200 mt-0.5">
+                    {eddReport.subject.freeze_status} · 15m PT{" "}
+                    {eddReport.subject.pass_through_15m_pct.toFixed(1)}%
+                  </div>
+                </div>
+                <div className="sm:col-span-2">
+                  <div className="text-[10px] uppercase tracking-wider text-slate-400">
+                    Pseudonymous PPRT
+                  </div>
+                  <div className="font-mono text-[#00D4AA] break-all mt-0.5">
+                    {eddReport.subject.pprt}
+                  </div>
+                </div>
+              </div>
+
+              <div>
+                <h4 className="text-[11px] font-semibold uppercase tracking-wider text-slate-300 mb-2">
+                  Explainability Drivers ({eddReport.explainability_drivers.length})
+                </h4>
+                <div className="space-y-1.5">
+                  {eddReport.explainability_drivers.map((d) => (
+                    <div
+                      key={d.code}
+                      className="p-2.5 rounded-lg bg-[#080D18] border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                    >
+                      <div>
+                        <div className="font-semibold text-white">{d.feature}</div>
+                        <div className="text-slate-400 mt-0.5">{d.description}</div>
+                      </div>
+                      <span className="font-mono text-[10px] px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-300 shrink-0">
+                        {d.code}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <h4 className="text-[11px] font-semibold uppercase tracking-wider text-slate-300 mb-2">
+                  Transaction &amp; Cascade Trace ({eddReport.transaction_trace.length})
+                </h4>
+                <div className="overflow-x-auto rounded-lg border border-slate-800">
+                  <table className="w-full text-left text-[11px]">
+                    <thead className="bg-slate-900/80 text-slate-400">
+                      <tr>
+                        <th className="px-3 py-2">Tx ID</th>
+                        <th className="px-3 py-2">Hop</th>
+                        <th className="px-3 py-2">Direction</th>
+                        <th className="px-3 py-2">Counterparty</th>
+                        <th className="px-3 py-2 text-right">Amount</th>
+                        <th className="px-3 py-2">Tier</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800 bg-[#080D18]">
+                      {eddReport.transaction_trace.length === 0 ? (
+                        <tr>
+                          <td colSpan={6} className="px-3 py-3 text-center text-slate-500">
+                            No ledger edges recorded for this node yet.
+                          </td>
+                        </tr>
+                      ) : (
+                        eddReport.transaction_trace.map((t, i) => (
+                          <tr key={`${t.tx_id}-${i}`}>
+                            <td className="px-3 py-2 font-mono text-slate-200">{t.tx_id}</td>
+                            <td className="px-3 py-2">H{t.hop}</td>
+                            <td className="px-3 py-2">{t.direction}</td>
+                            <td className="px-3 py-2 text-slate-300">
+                              {t.counterparty_label || t.counterparty_pprt}
+                            </td>
+                            <td className="px-3 py-2 text-right font-mono text-white">
+                              ₹{formatInr(t.amount)}
+                            </td>
+                            <td className="px-3 py-2 font-semibold">{t.risk_tier}</td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div className="p-3.5 rounded-lg bg-[#080D18] border border-slate-800 space-y-1.5">
+                <div className="text-[10px] uppercase tracking-wider text-slate-400">
+                  Audit Proof &amp; Recommended Action
+                </div>
+                <div className="font-mono text-[11px] text-[#00D4AA] break-all">
+                  SHA-256 Chain Head: {eddReport.audit_proof.sha256_chain_head}
+                </div>
+                <div className="text-slate-300">
+                  Privacy Guarantee: {eddReport.audit_proof.privacy_guarantee}
+                </div>
+                <div className="font-semibold text-white">
+                  Action: {eddReport.audit_proof.recommended_compliance_action}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
