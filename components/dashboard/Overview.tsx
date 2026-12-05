@@ -10,6 +10,8 @@ import {
   CartesianGrid,
 } from "recharts";
 import { ShieldAlert, CheckCircle2, Ban, Clock, Activity } from "lucide-react";
+import type { BackendHealthStatus } from "@/hooks/useBackendHealth";
+import type { HealthResponse } from "@/types/api";
 
 const MOCK_LATENCY_SERIES = [
   { window: "15:10", mockRiskChecks: 12, highRisk: 2, avgMs: 14.2 },
@@ -31,11 +33,40 @@ export function Overview({
   metrics,
   apiMode,
   sseState,
+  healthStatus = "idle",
+  health = null,
 }: {
   metrics: DashboardMetrics;
   apiMode: "mock" | "live";
   sseState: string;
+  healthStatus?: BackendHealthStatus;
+  health?: HealthResponse | null;
 }) {
+  // Engine badge from the real /health answer, re-checked every 30 s.
+  const engine: { text: string; tone: "ok" | "warn" | "bad" | "idle" } =
+    apiMode !== "live"
+      ? { text: "Mock mode", tone: "idle" }
+      : healthStatus === "waking"
+        ? { text: "Waking up…", tone: "warn" }
+        : healthStatus === "ready" && health?.redis === false
+          ? { text: "API up · Redis down", tone: "warn" }
+          : healthStatus === "ready"
+            ? {
+                text:
+                  typeof health?.mule_scores === "number" && health.mule_scores > 0
+                    ? `Online · ${health.mule_scores.toLocaleString("en-IN")} payees scored`
+                    : "Online",
+                tone: "ok",
+              }
+            : { text: "Backend unreachable", tone: "bad" };
+  const engineClass =
+    engine.tone === "ok"
+      ? "bg-[#22C55E]/10 border-[#22C55E]/40 text-[#22C55E]"
+      : engine.tone === "warn"
+        ? "bg-[#F59E0B]/10 border-[#F59E0B]/40 text-[#F59E0B]"
+        : engine.tone === "bad"
+          ? "bg-[#EF4444]/10 border-[#EF4444]/40 text-[#EF4444]"
+          : "bg-[#202023] border-[#27272A] text-[#71717A]";
   const kpis = [
     {
       label: "Pre-PIN Risk Checks",
@@ -89,8 +120,8 @@ export function Overview({
 
         <div className="p-3.5 rounded-lg bg-[#18181B] border border-[#27272A] flex items-center justify-between">
           <span className="text-xs text-[#A1A1AA]">ML &amp; Redis Engine</span>
-          <span className="px-2.5 py-0.5 rounded-md bg-[#202023] border border-[#27272A] text-[#71717A] text-[11px]">
-            {apiMode === "live" ? "Backend Disconnected" : "Awaiting Backend"}
+          <span className={`px-2.5 py-0.5 rounded-md border text-[11px] ${engineClass}`}>
+            {engine.text}
           </span>
         </div>
       </div>

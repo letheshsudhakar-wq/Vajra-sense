@@ -77,7 +77,7 @@ export default function DashboardPage() {
   const [section, setSection] = useState<DashboardSection>("overview");
   const [apiMode] = useState(() => getApiMode());
   const isLiveMode = apiMode === "live";
-  const { status: healthStatus, error: healthError } = useBackendHealth();
+  const { status: healthStatus, error: healthError, health } = useBackendHealth();
   const [metrics, setMetrics] = useState<DashboardMetrics>(
     isLiveMode
       ? {
@@ -750,7 +750,13 @@ export default function DashboardPage() {
         </header>
 
         {showAll && (
-          <Overview metrics={metrics} apiMode={apiMode} sseState={connectionState} />
+          <Overview
+            metrics={metrics}
+            apiMode={apiMode}
+            sseState={connectionState}
+            healthStatus={healthStatus}
+            health={health}
+          />
         )}
 
         {(showAll || section === "network") && (

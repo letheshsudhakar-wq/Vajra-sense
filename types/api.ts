@@ -80,6 +80,8 @@ export interface TxIngestResponse {
 export interface HealthResponse {
   status: string;
   redis?: boolean;
+  /** Payees with a mule-model score loaded in Redis. */
+  mule_scores?: number;
 }
 
 export interface GraphSnapshotNode {
