@@ -85,6 +85,7 @@ export interface GraphLink {
   source: string;
   target: string;
   amount: number;
+  transactionCount?: number;
   hop?: number | null;
   hopLabel: string;
   riskTier?: RiskTier;
@@ -355,6 +356,154 @@ function endpointId(endpoint: unknown) {
   return typeof endpoint === "object" && endpoint !== null && "id" in endpoint
     ? endpoint.id
     : endpoint;
+}
+
+type EdgePoint = { x: number; y: number };
+type AmountBadge = { left: number; right: number; top: number; bottom: number };
+type DrawnEdge = Omit<GraphLink, "source" | "target"> & {
+  source: string | EdgePoint;
+  target: string | EdgePoint;
+  __controlPoints?: number[] | null;
+};
+
+const inrAmount = new Intl.NumberFormat("en-IN", { maximumFractionDigits: 2 });
+
+function edgeAmountText({ amount, transactionCount, status }: GraphLink | DrawnEdge) {
+  // Snapshot relationships without a recorded payment use a zero placeholder.
+  if (!Number.isFinite(amount) || amount <= 0) return "Amount unavailable";
+  const count = typeof transactionCount === "number" && Number.isInteger(transactionCount) && transactionCount > 1
+    ? ` · ${transactionCount} txns`
+    : "";
+  const state = status && status !== "COMPLETED" ? `${status[0] + status.slice(1).toLowerCase()} ` : "";
+  return `${state}₹${inrAmount.format(amount)}${count}`;
+}
+
+function drawEdgeAmounts(
+  ctx: CanvasRenderingContext2D,
+  scale: number,
+  nodes: (GraphNode & EdgePoint)[],
+  links: DrawnEdge[],
+  isConnected: (link: DrawnEdge) => boolean,
+  edgeColor: (link: DrawnEdge) => string,
+) {
+  const transform = ctx.getTransform();
+  const pixelRatio = transform.a / scale;
+  const width = ctx.canvas.width / pixelRatio;
+  const height = ctx.canvas.height / pixelRatio;
+  const screenPoint = (x: number, y: number) => ({
+    x: x * scale + transform.e / pixelRatio,
+    y: y * scale + transform.f / pixelRatio,
+  });
+  const blocked: AmountBadge[] = [{ left: width - 147, right: width, top: 0, bottom: 52 }];
+  ctx.save();
+  for (const node of nodes) {
+    const { x, y } = screenPoint(node.x, node.y);
+    const radius = (NODE_RADIUS + 5) * scale;
+    blocked.push({ left: x - radius, right: x + radius, top: y - radius, bottom: y + radius });
+    if (scale >= 0.6) {
+      const status = node.held ? "On hold" : node.riskTier;
+      const detail = node.hiddenNeighbours ? `${status} · +${node.hiddenNeighbours} hidden` : status;
+      const reserveLabel = (text: string, font: string, offset: number) => {
+        ctx.font = font;
+        const halfLabel = (Math.min(LABEL_WIDTH, ctx.measureText(text).width) / 2 + 3) * scale;
+        const top = y + offset * scale;
+        blocked.push({ left: x - halfLabel, right: x + halfLabel, top, bottom: top + 14 * scale });
+      };
+      reserveLabel(node.label, "600 12px system-ui, sans-serif", NODE_RADIUS + 7);
+      reserveLabel(detail, "11px system-ui, sans-serif", NODE_RADIUS + 22);
+    }
+  }
+
+  ctx.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
+  ctx.font = "600 11px system-ui, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  const ordered = [...links].sort((a, b) => Number(isConnected(b)) - Number(isConnected(a)));
+  const paths = ordered.flatMap((link) => {
+    const { source, target, __controlPoints: curve } = link;
+    if (typeof source === "string" || typeof target === "string") return [];
+    // Match the renderer's control points for parallel edges and loops.
+    const pointAt = (t: number) => {
+      const u = 1 - t;
+      const coordinate = (axis: "x" | "y", index: number) => {
+        if (curve?.length === 4) {
+          return u ** 3 * source[axis] + 3 * u ** 2 * t * curve[index]
+            + 3 * u * t ** 2 * curve[index + 2] + t ** 3 * target[axis];
+        }
+        return curve?.length === 2
+          ? u ** 2 * source[axis] + 2 * u * t * curve[index] + t ** 2 * target[axis]
+          : u * source[axis] + t * target[axis];
+      };
+      return screenPoint(coordinate("x", 0), coordinate("y", 1));
+    };
+    return [{ link, pointAt }];
+  });
+  const fits = (box: AmountBadge) =>
+    box.left >= 4 && box.right <= width - 4 && box.top >= 4 && box.bottom <= height - 4
+    && !blocked.some((other) => box.left < other.right + 3 && box.right > other.left - 3
+      && box.top < other.bottom + 3 && box.bottom > other.top - 3);
+
+  for (const { link, pointAt } of paths) {
+    for (const t of [0.8, 0.72, 0.64, 0.56, 0.44, 0.32, 0.2, 0.9]) {
+      const tip = pointAt(t);
+      const previous = pointAt(t - 0.025);
+      const length = Math.hypot(tip.x - previous.x, tip.y - previous.y);
+      if (length === 0) continue;
+      const dx = (tip.x - previous.x) / length;
+      const dy = (tip.y - previous.y) / length;
+      const tail = { x: tip.x - 10 * dx, y: tip.y - 10 * dy };
+      const a = { x: tail.x - 3.5 * dy, y: tail.y + 3.5 * dx };
+      const b = { x: tail.x + 3.5 * dy, y: tail.y - 3.5 * dx };
+      const box = {
+        left: Math.min(tip.x, a.x, b.x), right: Math.max(tip.x, a.x, b.x),
+        top: Math.min(tip.y, a.y, b.y), bottom: Math.max(tip.y, a.y, b.y),
+      };
+      if (!fits(box)) continue;
+      ctx.beginPath();
+      ctx.moveTo(tip.x, tip.y);
+      ctx.lineTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+      ctx.closePath();
+      ctx.fillStyle = isConnected(link) ? edgeColor(link) : "#93ADC9";
+      ctx.fill();
+      blocked.push(box);
+      break;
+    }
+  }
+
+  for (const { link, pointAt } of paths) {
+    const text = edgeAmountText(link);
+    const halfWidth = ctx.measureText(text).width / 2 + 6;
+    let placement: AmountBadge | undefined;
+
+    for (const t of [0.5, 0.37, 0.63, 0.24, 0.76, 0.12, 0.88]) {
+      const { x, y } = pointAt(t);
+      if (x < 0 || x > width || y < 0 || y > height) continue;
+      for (const [dx, dy] of [[0, 0], [0, -14], [0, 14], [-18, 0], [18, 0],
+        [0, -28], [0, 28], [-36, 0], [36, 0], [0, -42], [0, 42], [-54, 0], [54, 0]]) {
+        const candidate = { left: x + dx - halfWidth, right: x + dx + halfWidth, top: y + dy - 9, bottom: y + dy + 9 };
+        if (!fits(candidate)) continue;
+        placement = candidate;
+        break;
+      }
+      if (placement) break;
+    }
+    if (!placement) continue;
+
+    const { left, right, top, bottom } = placement;
+    const highlighted = isConnected(link);
+    ctx.beginPath();
+    ctx.roundRect(left, top, right - left, bottom - top, 4);
+    ctx.fillStyle = "#111A27";
+    ctx.fill();
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = highlighted ? "#60A5FA" : "#314257";
+    ctx.stroke();
+    ctx.fillStyle = highlighted ? "#DBEAFE" : "#AEC9E8";
+    ctx.fillText(text, (left + right) / 2, (top + bottom) / 2);
+    blocked.push(placement);
+  }
+  ctx.restore();
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -778,14 +927,16 @@ export function MuleNetwork({
               cooldownTicks={0}
               nodeRelSize={NODE_RADIUS}
               nodeVal={1}
-              linkDirectionalArrowLength={7}
-              linkDirectionalArrowRelPos={0.92}
-              linkDirectionalArrowColor={linkColor}
               linkColor={linkColor}
               linkWidth={(link) => linkIsConnected(link) ? 1.8 : 1.15}
               linkCurvature={(link) => link.curvature}
               linkLineDash={(link) => link.status === "HELD" ? [5, 4] : null}
-              linkLabel={(link) => (link.status === "HELD" ? "Held \u00b7 \u20b9" : "\u20b9") + formatInr(link.amount)}
+              linkLabel={(link) => createElement("div", { className: "px-2 py-1 text-xs" },
+                <div className="font-semibold text-[#DBEAFE]">{edgeAmountText(link as DrawnEdge)}</div>,
+                <div>{link.hopLabel}</div>,
+                link.txId ? <div className="break-all font-mono">{link.txId}</div> : null,
+              )}
+              onRenderFramePost={(ctx, scale) => drawEdgeAmounts(ctx, scale, graphData.nodes, graphData.links, linkIsConnected, linkColor)}
               nodeLabel={(node) => createElement("div", { className: "max-w-72 px-2 py-1 text-xs" },
                 <div className="font-semibold text-[#E2E8F0]">{node.label}</div>,
                 <div className="break-all font-mono text-[#E2E8F0]">{node.id}</div>,
