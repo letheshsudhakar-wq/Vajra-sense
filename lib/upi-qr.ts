@@ -6,7 +6,7 @@ export interface ParsedUpiQr {
   note?: string;
 }
 
-const VPA_REGEX = /^[a-zA-Z0-9._-]{2,64}@[a-zA-Z0-9.-]{2,32}$/;
+const VPA_REGEX = /^[a-zA-Z0-9._+-]{1,64}@[a-zA-Z0-9.-]{2,64}$/;
 
 /**
  * Parses and validates a standard UPI QR payload:
@@ -41,10 +41,12 @@ export function parseUpiQrPayload(rawText: string): ParsedUpiQr {
   let amount: number | undefined;
   if (amRaw !== null && amRaw.trim() !== "") {
     const parsedAmount = Number(amRaw.trim());
-    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0 || parsedAmount > 1000000) {
+    if (!Number.isFinite(parsedAmount) || parsedAmount < 0 || parsedAmount > 1000000) {
       throw new Error("Invalid payment amount in QR code.");
     }
-    amount = parsedAmount;
+    if (parsedAmount > 0) {
+      amount = parsedAmount;
+    }
   }
 
   const pnRaw = (params.get("pn") || "").trim();
