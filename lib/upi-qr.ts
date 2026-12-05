@@ -19,14 +19,11 @@ export function parseUpiQrPayload(rawText: string): ParsedUpiQr {
     throw new Error("Unsupported QR code. Please scan a valid UPI payment QR.");
   }
 
-  let url: URL;
-  try {
-    url = new URL(trimmed);
-  } catch {
+  const queryIndex = trimmed.indexOf("?");
+  if (queryIndex === -1) {
     throw new Error("Malformed UPI QR code.");
   }
-
-  const params = url.searchParams;
+  const params = new URLSearchParams(trimmed.slice(queryIndex + 1));
   const pa = (params.get("pa") || "").trim().toLowerCase();
   if (!VPA_REGEX.test(pa)) {
     throw new Error("Invalid recipient UPI ID in QR code.");
