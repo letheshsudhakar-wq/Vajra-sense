@@ -28,7 +28,14 @@ export function QRScanner() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const controlsRef = useRef<IScannerControls | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const fallbackTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const scanHandledRef = useRef(false);
+
+  const logDev = useCallback((event: string) => {
+    if (process.env.NODE_ENV === "development") {
+      console.info(`[VajraSense QR] ${event}`);
+    }
+  }, []);
 
   const [torchOn, setTorchOn] = useState(false);
   const [torchSupported, setTorchSupported] = useState(false);
@@ -42,6 +49,10 @@ export function QRScanner() {
 
   // Stop camera and release resources
   const stopCamera = useCallback(() => {
+    if (fallbackTimerRef.current) {
+      clearInterval(fallbackTimerRef.current);
+      fallbackTimerRef.current = null;
+    }
     try {
       controlsRef.current?.stop();
     } catch {

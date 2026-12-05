@@ -425,8 +425,8 @@ export default function DashboardPage() {
 
   const appUrl =
     typeof window !== "undefined"
-      ? `${window.location.origin}/app`
-      : "https://vajrasense.vercel.app/app";
+      ? `${window.location.origin}/judge`
+      : "https://vajrasense.vercel.app/judge";
 
   const handleSimulateMuleChain = async () => {
     if (isSimulatingChain) return;
