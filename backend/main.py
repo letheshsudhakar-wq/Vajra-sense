@@ -1137,16 +1137,31 @@ async def _get_bank_policy(r: aioredis.Redis, bank_id: Optional[str]) -> dict[st
             "source": "default", "updated_at": None}
 
 
-async def _freeze_debits(r: aioredis.Redis, pprt: str, minutes: int, reason: str) -> dict[str, Any]:
-    """Freeze an account's outgoing payments for `minutes`. Never shortens an active freeze."""
+async def _freeze_debits(
+    r: aioredis.Redis, pprt: str, minutes: int, reason: str, lien_amount: Optional[float] = None
+) -> dict[str, Any]:
+    """Freeze an account's outgoing payments for `minutes`. Never shortens an active freeze.
+
+    With `lien_amount` only that much is locked (a lien on the traced money, like a bank's lien on a
+    disputed amount): money the account receives afterwards, such as a salary, can still be spent.
+    Without it the whole account is frozen (the bank's own threshold freeze)."""
     key = _node_key(pprt)
     cur = await r.hgetall(key)
+    active = _hold_active(cur)
     until = time.time() + minutes * 60
-    if _hold_active(cur) and cur.get("hold_until"):
+    if active and cur.get("hold_until"):
         until = max(until, float(cur["hold_until"]))
     now_iso = datetime.now(timezone.utc).isoformat()
-    await r.hset(key, mapping={"hold": "1", "hold_since": cur.get("hold_since") if _hold_active(cur) else now_iso,
-                               "hold_until": f"{until:.0f}", "hold_reason": reason})
+    mapping = {"hold": "1", "hold_since": cur.get("hold_since") if active else now_iso,
+               "hold_until": f"{until:.0f}", "hold_reason": reason}
+    if lien_amount is not None and (not active or cur.get("lien_amount")):
+        prev = float(cur.get("lien_amount") or 0.0) if active else 0.0
+        mapping["lien_amount"] = f"{prev + lien_amount:.2f}"
+        if not active:
+            mapping["lien_free"] = "0"
+    elif lien_amount is None:
+        mapping["lien_amount"] = ""  # full freeze
+    await r.hset(key, mapping=mapping)
     return {"until": until, "until_iso": datetime.fromtimestamp(until, timezone.utc).isoformat(),
             "minutes": minutes, "reason": reason}
 
@@ -1280,7 +1295,8 @@ async def _ring_member_flagged(r: aioredis.Redis, nodes: list[str]) -> Optional[
 
 
 async def _track_relay(
-    r: aioredis.Redis, src: str, dst: str, amount: float, ts: float, tx_id: str, is_fraud: bool
+    r: aioredis.Redis, src: str, dst: str, amount: float, ts: float, tx_id: str, is_fraud: bool,
+    repeat_payee: bool = False,
 ) -> Optional[dict[str, Any]]:
     """Follow money through accounts while it moves. When an account forwards most of a payment it
     received in the last RING_WINDOW_S, the two payments are one chain. A chain with
@@ -1294,6 +1310,10 @@ async def _track_relay(
     recent = await r.zrangebyscore(in_key, window_start, ts + 1)
 
     source = None
+    # Paying someone you've paid before (rent, family) is not a relay hop, unless the money came
+    # from a reported fraud.
+    if repeat_payee:
+        recent = [m for m in recent if json.loads(m).get("fraud")]
     for member in reversed(recent):  # newest first
         rec = json.loads(member)
         if RELAY_MIN_SHARE * rec["amt"] <= amount <= rec["amt"] * 1.05:
@@ -1370,7 +1390,14 @@ async def _track_relay(
         await r.hset(_node_key(n), mapping=mapping)
     holder_bank = await r.hget(_node_key(dst), "bank_id")
     policy = await _get_bank_policy(r, holder_bank)
-    freeze = await _freeze_debits(r, dst, policy["freeze_minutes"], "live_mule_ring")
+    dst_info = await r.hmget(_node_key(dst), ["is_merchant_acct", "trust_shield"])
+    if dst_info[0] == "1" or float(dst_info[1] or 0.0) >= 0.8:
+        # A verified merchant at the end of a chain is where a victim bought something, not a mule:
+        # alert its bank, never hold it.
+        await r.hset(key, mapping={"status": "alerted", "trigger": data.get("trigger") or trigger or "",
+                                   "holder": "", "note": "ended at a verified merchant: alert only"})
+        return await _ring_public(r, ring_id)
+    freeze = await _freeze_debits(r, dst, policy["freeze_minutes"], "live_mule_ring", lien_amount=amount)
     held_total = float(data.get("amount_held", 0.0)) + amount
     await r.hset(key, mapping={
         "status": "alerted", "holder": dst, "amount_held": str(held_total),
@@ -1478,9 +1505,20 @@ async def tx_ingest(payload: TxIngestRequest) -> TxIngestResponse:
     dst_bank, dst_ifsc = _resolve_home_bank(dst, raw_identifier=raw_dst)
     event_ts = float(payload.ts) if payload.ts is not None else time.time()
 
-    # A held account (live mule ring) cannot move money on: the payment is stopped, the money stays.
-    src_hold = await r.hmget(_node_key(src), ["hold", "live_ring", "taint", "hold_until"])
-    if _hold_active({"hold": src_hold[0], "hold_until": src_hold[3]}):
+    # Paid this payee before? Then it's a known relationship (rent, family), not a relay hop.
+    repeat_payee = bool(await r.sismember(_out_edges_key(src), dst))
+
+    # A held account (live mule ring) cannot move the held money on: the payment is stopped.
+    # Under a lien only the traced amount is locked; money received after the hold stays usable.
+    src_hold = await r.hmget(_node_key(src), ["hold", "live_ring", "taint", "hold_until", "lien_amount", "lien_free"])
+    src_held = _hold_active({"hold": src_hold[0], "hold_until": src_hold[3]})
+    spending_free = False
+    if src_held and src_hold[4]:
+        free = float(src_hold[5] or 0.0)
+        if payload.amount <= free:
+            await r.hset(_node_key(src), "lien_free", f"{free - payload.amount:.2f}")
+            src_held, spending_free = False, True
+    if src_held:
         ring_id = src_hold[1]
         src_data = await r.hgetall(_node_key(src))
         await r.hsetnx(_node_key(dst), "bank_id", dst_bank)
@@ -1562,7 +1600,14 @@ async def tx_ingest(payload: TxIngestRequest) -> TxIngestResponse:
         seeds.append((dst, explicit_taint, 0))
 
     propagated_nodes = await _propagate_taint_bfs(r, seeds, max_hops=payload.max_hops)
-    ring = await _track_relay(r, src, dst, payload.amount, event_ts, tx_id, payload.is_fraud)
+    # Spending money that arrived after the hold is the account's own: not part of the chain.
+    ring = None if spending_free else await _track_relay(
+        r, src, dst, payload.amount, event_ts, tx_id, payload.is_fraud, repeat_payee=repeat_payee)
+    # Money arriving at an account under a lien is its own, unless it is the traced money itself.
+    dst_hold = await r.hmget(_node_key(dst), ["hold", "hold_until", "lien_amount", "lien_free"])
+    if (_hold_active({"hold": dst_hold[0], "hold_until": dst_hold[1]}) and dst_hold[2]
+            and not (ring and ring.get("holder") == dst and ring.get("status") in ("alerted", "held"))):
+        await r.hset(_node_key(dst), "lien_free", f"{float(dst_hold[3] or 0.0) + payload.amount:.2f}")
 
     src_data = await r.hgetall(_node_key(src))
     dst_data = await r.hgetall(_node_key(dst))

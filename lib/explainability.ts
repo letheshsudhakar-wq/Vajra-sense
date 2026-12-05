@@ -117,7 +117,7 @@ const REASON_DICTIONARY: Record<
     customerText:
       "This account is passing on money it received minutes ago in a chain that matches a scam in progress. Payments to it are on hold.",
     commandCentreText:
-      "Live relay chain: received funds forwarded onward within 30 minutes (2+ relays, or 1 relay from a reported fraud or HIGH account). Holder's outgoing payments are held.",
+      "Live relay chain: received funds forwarded onward within 30 minutes (2+ relays, or 1 relay from a reported fraud or HIGH account). A lien holds the traced amount at the current holder; money it receives later stays usable. Repeat payees are not relays; verified merchants are alerted, never held.",
   },
   BANK_THRESHOLD_FREEZE: {
     customerText:
