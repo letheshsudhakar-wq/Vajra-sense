@@ -34,7 +34,7 @@ import json
 import os
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
@@ -132,11 +132,31 @@ def log(msg: str) -> None:
 # --------------------------------------------------------------------------- features
 
 
+def relabel(fb: FeatureBuilder, w: Window, df: pd.DataFrame, lag: int) -> pd.DataFrame:
+    """Recompute the label column (flagged in the window or within `lag` days after it)."""
+    fb.prepare()
+    lag_end = w.sql(w.end + timedelta(days=lag))
+    pos = fb.ctx.con.execute(
+        f"SELECT account_id FROM flags WHERE flag_date >= {w.sql(w.start)} AND flag_date < {lag_end}"
+    ).df()["account_id"]
+    df = df.copy()
+    df["label"] = df["account_id"].isin(set(pos)).astype("int32")
+    return df
+
+
 def load_or_build(fb: FeatureBuilder, w: Window, labels: bool, lag: int, cache: Path, rebuild: bool) -> pd.DataFrame:
     path = cache / f"{fb.ctx.mode}_{w.key}_h{fb.history_days}{'_l' + str(lag) if labels else ''}.parquet"
     if path.exists() and not rebuild:
         log(f"[{w.key}] cached {path.name}")
         return pd.read_parquet(path)
+    if labels and not rebuild:
+        # Same window cached with another label lag: features are identical, only the label differs.
+        other = sorted(cache.glob(f"{fb.ctx.mode}_{w.key}_h{fb.history_days}_l*.parquet"))
+        if other:
+            df = relabel(fb, w, pd.read_parquet(other[0]), lag)
+            log(f"[{w.key}] reused {other[0].name}, relabelled with lag {lag}d: {int(df['label'].sum()):,} positives")
+            df.to_parquet(path, index=False)
+            return df
     df = fb.build(w, with_labels=labels, label_lag_days=lag)
     df.to_parquet(path, index=False)
     return df
