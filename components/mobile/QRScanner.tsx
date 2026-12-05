@@ -28,14 +28,14 @@ export function QRScanner() {
   const [torchOn, setTorchOn] = useState(false);
   const [torchSupported, setTorchSupported] = useState(false);
   const [devices, setDevices] = useState<Array<{ id: string; label: string }>>([]);
-  const [activeDeviceIndex, setActiveDeviceIndex] = useState(0);
+  const [activeDeviceId, setActiveDeviceId] = useState<string>();
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [scanError, setScanError] = useState<string | null>(null);
   const [retryToken, setRetryToken] = useState(0);
 
-  const stopCamera = useCallback(async () => {
-    const scanner = scannerRef.current;
-    scannerRef.current = null;
+  const stopCamera = useCallback(async (scanner = scannerRef.current) => {
+    const isCurrentScanner = scanner === scannerRef.current;
+    if (isCurrentScanner) scannerRef.current = null;
     if (scanner) {
       try {
         if (scanner.isScanning) {
@@ -50,8 +50,10 @@ export function QRScanner() {
         // Ignore clear errors
       }
     }
-    setTorchOn(false);
-    setTorchSupported(false);
+    if (isCurrentScanner) {
+      setTorchOn(false);
+      setTorchSupported(false);
+    }
   }, []);
 
   const handleDecodedText = useCallback(
@@ -114,10 +116,6 @@ export function QRScanner() {
 
       try {
         setCameraError(null);
-        const cameras = await Html5Qrcode.getCameras().catch(() => []);
-        if (cancelled) return;
-        setDevices(cameras);
-
         const scanner = new Html5Qrcode(READER_ELEMENT_ID, {
           formatsToSupport: [Html5QrcodeSupportedFormats.QR_CODE],
           useBarCodeDetectorIfSupported: true,
@@ -125,12 +123,7 @@ export function QRScanner() {
         });
         scannerRef.current = scanner;
 
-        const selectedCamera = cameras[activeDeviceIndex];
-        const cameraConfig: string | MediaTrackConstraints = selectedCamera?.id
-          ? selectedCamera.id
-          : { facingMode: "environment" };
-
-        await scanner.start(
+        const start = (cameraConfig: string | MediaTrackConstraints) => scanner.start(
           cameraConfig,
           {
             fps: 15,
@@ -150,8 +143,19 @@ export function QRScanner() {
           }
         );
 
+        try {
+          await start(activeDeviceId ?? { facingMode: { exact: "environment" } });
+        } catch (err) {
+          if (cancelled) return;
+          // html5-qrcode wraps getUserMedia errors in a string.
+          if (activeDeviceId || !/Overconstrained|ConstraintNotSatisfied|NotFound|DevicesNotFound/i.test(String(err))) {
+            throw err;
+          }
+          await start({ facingMode: "environment" });
+        }
+
         if (cancelled) {
-          await stopCamera();
+          await stopCamera(scanner);
           return;
         }
 
@@ -162,6 +166,13 @@ export function QRScanner() {
           setTorchSupported(Boolean(caps?.torch));
         } catch {
           setTorchSupported(false);
+        }
+
+        const cameras = await navigator.mediaDevices.enumerateDevices().catch(() => []);
+        if (!cancelled) {
+          setDevices(cameras
+            .filter((device) => device.kind === "videoinput" && device.deviceId)
+            .map((device) => ({ id: device.deviceId, label: device.label })));
         }
       } catch (err) {
         if (cancelled) return;
@@ -184,7 +195,7 @@ export function QRScanner() {
       cancelled = true;
       void stopCamera();
     };
-  }, [activeDeviceIndex, handleDecodedText, retryToken, stopCamera]);
+  }, [activeDeviceId, handleDecodedText, retryToken, stopCamera]);
 
   const handleToggleTorch = async () => {
     const scanner = scannerRef.current;
@@ -201,9 +212,12 @@ export function QRScanner() {
   };
 
   const handleSwitchCamera = () => {
-    if (devices.length < 2) return;
+    const scanner = scannerRef.current;
+    if (devices.length < 2 || !scanner?.isScanning) return;
+    const currentId = scanner.getRunningTrackSettings().deviceId ?? activeDeviceId;
+    const currentIndex = devices.findIndex((device) => device.id === currentId);
     void stopCamera().then(() => {
-      setActiveDeviceIndex((idx) => (idx + 1) % devices.length);
+      setActiveDeviceId(devices[(currentIndex + 1) % devices.length].id);
     });
   };
 
