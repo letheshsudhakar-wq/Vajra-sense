@@ -17,6 +17,7 @@ Column prefixes = feature groups (used for the ablation table):
   w_ window flow      h_ history       r_ change vs own history
   s_ account static   c_ customer / identity
   p_ prior labels     g_ graph (shared counterparties with known mules)
+  l_ mule layers (money flowing out of known / reported mules, across banks via UPI IDs)
   d_ device / session (D3)
 """
 
@@ -40,8 +41,19 @@ CUSTOMER_NUMS = ["declared_annual_income", "pan_available", "aadhaar_seeded", "e
 
 GROUPS = {
     "w_": "window flow", "h_": "history", "r_": "change vs history", "s_": "account static",
-    "c_": "customer / identity", "p_": "prior labels", "g_": "graph", "d_": "device / session",
+    "c_": "customer / identity", "p_": "prior labels", "g_": "graph", "l_": "mule layers",
+    "d_": "device / session",
 }
+
+# network.month counts months from April 2024 (0..23 = Apr 2024 .. Mar 2026, matching payee_daily_payers).
+NETWORK_EPOCH = date(2024, 4, 1)
+# A payee with this many payers in the window (or a merchant) is a hub: kept, never expanded through.
+HUB_MIN_PAYERS = 25
+LAYER_MAX_HOPS = 3
+
+
+def _network_month(d: date) -> int:
+    return (d.year - NETWORK_EPOCH.year) * 12 + (d.month - NETWORK_EPOCH.month)
 
 
 @dataclass(frozen=True)
@@ -142,6 +154,7 @@ class FeatureBuilder:
             ("customer_identity", lambda: self._customer(w)),
             ("prior_labels", lambda: self._prior_labels(w)),
             ("graph_shared_cp", lambda: self._graph(w)),
+            ("graph_layers", lambda: self._graph_layers(w)),
             ("device_session", lambda: self._device(w)),
         ]
         built: list[str] = []
@@ -381,6 +394,158 @@ class FeatureBuilder:
               coalesce(count(*) FILTER (WHERE j.dc = 'C' AND j.n_mule_other > 0), 0) AS g_payers_shared_with_mules_n
             FROM f_window_flow f LEFT JOIN j USING (account_id) GROUP BY 1
         """)
+
+    def _graph_layers(self, w: Window) -> None:
+        """Mule layers across banks: who received money from known mules, and from whom they did.
+
+        Links an account to the accounts it pays through UPI IDs, not the masked cp_identifier:
+          network (payer account -> payee_ref, per month) -> payee_registry (payee_ref -> UPI ID)
+          -> S5 vpa_directory (UPI ID -> account), plus S5 payments_extract account-to-account rows.
+        Seeds are accounts flagged before the window (known mules) and accounts whose UPI ID victims
+        named in scam reports filed before the window ends. Layer 1 = accounts paid by a seed in the
+        window, layer 2 = paid by layer 1, layer 3 = paid by layer 2. Money that reaches a merchant or
+        a busy hub (>= HUB_MIN_PAYERS payers in the window) stops there: one supermarket must not pull in
+        everyone who shops at it. The same hub rule as the app's live ring view.
+
+        Accounts with no UPI ID in vpa_directory get NULL for the inflow features (unknown, not zero).
+        """
+        ctx, ws, we = self.ctx, w.sql(w.start), w.sql(w.end)
+        ctx.need("network", "payee_registry", "s5_vpa_directory")
+        con = ctx.con
+        m0, m1 = _network_month(w.start), _network_month(w.end)
+        vcols = set(ctx.columns("s5_vpa_directory"))
+        v_created = (f"AND (created_date IS NULL OR TRY_CAST(created_date AS DATE) < {we})"
+                     if "created_date" in vcols else "")
+        con.execute(f"""
+            CREATE OR REPLACE TEMP TABLE l_vpa AS
+            SELECT DISTINCT lower(trim(vpa)) AS vpa, account_id FROM v_s5_vpa_directory
+            WHERE vpa IS NOT NULL AND account_id IS NOT NULL AND trim(vpa) <> '' {v_created}
+        """)
+        con.execute(f"""
+            CREATE OR REPLACE TEMP TABLE l_edge AS
+            WITH reg AS (SELECT payee_ref, any_value(lower(trim(payee_identifier))) AS vpa,
+                                any_value(lower(CAST(payee_type AS VARCHAR))) AS ptype
+                         FROM v_payee_registry WHERE coalesce(trim(payee_identifier), '') <> '' GROUP BY 1)
+            SELECT n.account_id AS src, reg.vpa, any_value(reg.ptype) AS ptype,
+                   sum(TRY_CAST(n.amount AS DOUBLE)) AS amt, sum(TRY_CAST(n.n_txn AS BIGINT)) AS n
+            FROM v_network n JOIN reg USING (payee_ref)
+            WHERE TRY_CAST(n.month AS INTEGER) >= {m0} AND TRY_CAST(n.month AS INTEGER) < {m1}
+            GROUP BY 1, 2
+        """)
+        # Payee hubs: many payers in the window, or a merchant.
+        con.execute(f"""
+            CREATE OR REPLACE TEMP TABLE l_vpa_deg AS
+            SELECT vpa, count(DISTINCT src) AS deg, bool_or(ptype = 'merchant') AS merchant
+            FROM l_edge GROUP BY 1
+        """)
+        ae_parts = ["SELECT e.src, v.account_id AS dst, e.amt FROM l_edge e JOIN l_vpa v USING (vpa)"]
+        if ctx.table("s5_payments_extract") is not None:
+            pcols = set(ctx.columns("s5_payments_extract"))
+            if {"account_id", "counterparty_account_id", "direction", "ts", "amount"} <= pcols:
+                ctx.need("s5_payments_extract")
+                dr = "upper(CAST(direction AS VARCHAR))"
+                ae_parts.append(f"""
+                    SELECT CASE WHEN {dr} LIKE 'C%' OR {dr} IN ('IN', 'INWARD', 'RECEIVED') THEN counterparty_account_id ELSE account_id END,
+                           CASE WHEN {dr} LIKE 'C%' OR {dr} IN ('IN', 'INWARD', 'RECEIVED') THEN account_id ELSE counterparty_account_id END,
+                           TRY_CAST(amount AS DOUBLE)
+                    FROM v_s5_payments_extract
+                    WHERE counterparty_account_id IS NOT NULL AND account_id IS NOT NULL
+                      AND TRY_CAST(ts AS TIMESTAMP) >= {ws} AND TRY_CAST(ts AS TIMESTAMP) < {we}""")
+        con.execute(f"""
+            CREATE OR REPLACE TEMP TABLE l_ae AS
+            SELECT src, dst, sum(amt) AS amt FROM ({' UNION ALL '.join(ae_parts)})
+            WHERE src IS NOT NULL AND dst IS NOT NULL AND src <> dst GROUP BY 1, 2
+        """)
+        con.execute(f"""
+            CREATE OR REPLACE TEMP TABLE l_acct_hub AS
+            SELECT v.account_id, max(d.deg) AS deg, bool_or(d.merchant) AS merchant,
+                   (max(d.deg) >= {HUB_MIN_PAYERS} OR bool_or(d.merchant)) AS hub
+            FROM l_vpa v JOIN l_vpa_deg d USING (vpa) GROUP BY 1
+        """)
+
+        # Seeds: known mules + accounts whose UPI ID victims reported before the window ends.
+        reported = "SELECT NULL::VARCHAR AS account_id, 0 AS n WHERE false"
+        if ctx.table("s5_scam_reports") is not None and {"suspect_vpa", "report_ts"} <= set(ctx.columns("s5_scam_reports")):
+            ctx.need("s5_scam_reports")
+            reported = f"""SELECT v.account_id, count(*) AS n FROM v_s5_scam_reports r
+                JOIN l_vpa v ON v.vpa = lower(trim(r.suspect_vpa))
+                WHERE TRY_CAST(r.report_ts AS TIMESTAMP) < {we} GROUP BY 1"""
+        con.execute(f"CREATE OR REPLACE TEMP TABLE l_reported AS {reported}")
+        con.execute("""CREATE OR REPLACE TEMP TABLE l_seed AS
+            SELECT account_id FROM prior_mules UNION SELECT account_id FROM l_reported""")
+
+        # Layers downstream of the seeds, not expanded through hubs.
+        con.execute("""CREATE OR REPLACE TEMP TABLE l_layer AS
+            SELECT account_id, 0 AS layer FROM l_seed""")
+        for k in range(1, LAYER_MAX_HOPS + 1):
+            con.execute(f"""
+                INSERT INTO l_layer
+                SELECT DISTINCT ae.dst, {k} FROM l_ae ae
+                JOIN l_layer prev ON prev.account_id = ae.src AND prev.layer = {k - 1}
+                LEFT JOIN l_acct_hub h ON h.account_id = ae.dst
+                WHERE ae.dst NOT IN (SELECT account_id FROM l_layer) AND NOT coalesce(h.hub, false)
+            """)
+
+        con.execute(f"""
+            CREATE OR REPLACE TEMP TABLE f_graph_layers AS
+            WITH has_vpa AS (SELECT DISTINCT account_id FROM l_vpa),
+            lay AS (SELECT account_id, min(layer) AS layer FROM l_layer GROUP BY 1),
+            -- money in from seeds / from the previous layer
+            inflow AS (
+              SELECT ae.dst AS account_id,
+                     sum(ae.amt) AS in_amt,
+                     sum(ae.amt) FILTER (WHERE ae.src IN (SELECT account_id FROM l_seed)) AS in_seed_amt,
+                     count(DISTINCT ae.src) FILTER (WHERE ae.src IN (SELECT account_id FROM l_seed)) AS in_seed_n,
+                     count(DISTINCT ae.src) FILTER (WHERE ae.src IN (SELECT account_id FROM prior_mules)) AS in_known_mule_n,
+                     sum(ae.amt) FILTER (WHERE ls.layer IS NOT NULL) AS in_layer_amt
+              FROM l_ae ae LEFT JOIN lay ls ON ls.account_id = ae.src GROUP BY 1),
+            outflow AS (
+              SELECT ae.src AS account_id,
+                     sum(ae.amt) FILTER (WHERE ae.dst IN (SELECT account_id FROM l_seed)) AS out_seed_amt,
+                     count(DISTINCT ae.dst) FILTER (WHERE ae.dst IN (SELECT account_id FROM l_seed)) AS out_seed_n
+              FROM l_ae ae GROUP BY 1),
+            -- payees (UPI IDs) shared with seeds, across banks, weighted by 1/payers
+            seed_payee AS (SELECT e.vpa, count(DISTINCT e.src) AS n_seed FROM l_edge e
+                           WHERE e.src IN (SELECT account_id FROM l_seed) GROUP BY 1),
+            spend AS (
+              SELECT e.src AS account_id, sum(e.amt) AS out_amt,
+                     coalesce(sum(e.amt) FILTER (WHERE d.merchant), 0) / nullif(sum(e.amt), 0) AS merchant_share,
+                     avg(d.deg) AS payee_mean_payers,
+                     sum((coalesce(sp.n_seed, 0) - (e.src IN (SELECT account_id FROM l_seed))::INT) / d.deg)
+                       AS payees_shared_with_seeds_w
+              FROM l_edge e JOIN l_vpa_deg d USING (vpa) LEFT JOIN seed_payee sp USING (vpa) GROUP BY 1)
+            SELECT f.account_id,
+              (hv.account_id IS NOT NULL)::INT AS l_has_upi_id,
+              lay.layer AS l_layer,
+              CASE WHEN hv.account_id IS NULL THEN NULL ELSE coalesce(i.in_seed_amt, 0) END AS l_in_from_seeds_amt,
+              CASE WHEN hv.account_id IS NULL THEN NULL ELSE coalesce(i.in_seed_n, 0) END AS l_in_from_seeds_n,
+              CASE WHEN hv.account_id IS NULL THEN NULL ELSE coalesce(i.in_known_mule_n, 0) END AS l_in_from_known_mules_n,
+              CASE WHEN hv.account_id IS NULL THEN NULL ELSE coalesce(i.in_layer_amt, 0) / nullif(i.in_amt, 0) END AS l_in_from_layers_share,
+              coalesce(o.out_seed_amt, 0) AS l_out_to_seeds_amt,
+              coalesce(o.out_seed_n, 0) AS l_out_to_seeds_n,
+              coalesce(o.out_seed_amt, 0) / nullif(sp.out_amt, 0) AS l_out_to_seeds_share,
+              sp.payees_shared_with_seeds_w AS l_payees_shared_with_seeds_w,
+              sp.merchant_share AS l_spend_merchant_share,
+              sp.payee_mean_payers AS l_payee_mean_payers,
+              CASE WHEN hv.account_id IS NULL THEN NULL ELSE coalesce(rp.n, 0) END AS l_reported_by_victims,
+              h.deg AS l_own_upi_payers,
+              h.merchant::INT AS l_own_upi_merchant
+            FROM f_window_flow f
+            LEFT JOIN has_vpa hv USING (account_id)
+            LEFT JOIN lay USING (account_id)
+            LEFT JOIN inflow i USING (account_id)
+            LEFT JOIN outflow o USING (account_id)
+            LEFT JOIN spend sp USING (account_id)
+            LEFT JOIN l_reported rp USING (account_id)
+            LEFT JOIN l_acct_hub h USING (account_id)
+        """)
+        stats = con.execute("""SELECT count(*) AS edges, (SELECT count(*) FROM l_ae) AS acct_edges,
+            (SELECT count(*) FROM l_seed) AS seeds, (SELECT count(*) FROM l_reported) AS reported,
+            (SELECT count(*) FILTER (WHERE layer > 0) FROM l_layer) AS layered,
+            (SELECT avg(l_has_upi_id) FROM f_graph_layers) AS upi_coverage FROM l_edge""").fetchone()
+        self.log(f"[{w.key}]   layers: {stats[0]:,} payer->UPI edges, {stats[1]:,} account->account edges, "
+                 f"{stats[2]:,} seeds ({stats[3]:,} reported by victims), {stats[4]:,} accounts in layers 1-{LAYER_MAX_HOPS}, "
+                 f"UPI ID known for {100 * (stats[5] or 0):.1f}% of accounts")
 
     def _device(self, w: Window) -> None:
         ctx, ws, we = self.ctx, w.sql(w.start), w.sql(w.end)

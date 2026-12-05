@@ -98,6 +98,15 @@ REASONS = {
     "w_cash_dr_amt": "Large cash withdrawals",
     "w_n_cr": "Many incoming payments",
     "w_max_cr": "A very large single payment received",
+    "l_layer": "Receives money that came out of a known mule account (mule chain)",
+    "l_in_from_seeds_amt": "Receives money directly from known or reported mule accounts",
+    "l_in_from_seeds_n": "Paid by several known or reported mule accounts",
+    "l_in_from_known_mules_n": "Paid by accounts already flagged as mules",
+    "l_in_from_layers_share": "Most incoming money comes from a mule chain",
+    "l_out_to_seeds_amt": "Sends money to known or reported mule accounts",
+    "l_out_to_seeds_share": "Most outgoing money goes to known or reported mule accounts",
+    "l_payees_shared_with_seeds_w": "Pays the same UPI IDs as known mule accounts, across banks",
+    "l_reported_by_victims": "Its UPI ID was named in scam reports",
 }
 
 LGB_PARAMS = {
@@ -208,6 +217,44 @@ def choose_cutoffs(y: np.ndarray, p: np.ndarray, high_precision: float, friction
                     f"MEDIUM warns at most {friction_budget:.1%} of unflagged accounts"}
 
 
+# Genuine accounts a bank is willing to freeze by mistake (share of its unflagged accounts).
+FP_TARGETS = (0.0005, 0.001, 0.002, 0.005, 0.01)
+
+
+def operating_points(y: np.ndarray, p: np.ndarray, banks: np.ndarray | None) -> dict:
+    """Each bank picks its own mule threshold. For every bank (and all banks together), what each
+    choice costs and buys on the validation quarter: threshold on the calibrated score, mules caught,
+    precision, and genuine accounts frozen per 10,000. Thresholds come from that bank's own genuine
+    accounts, so a bank with cleaner traffic gets a lower threshold for the same false-positive budget."""
+    groups = {"ALL": np.ones(len(y), bool)}
+    if banks is not None:
+        for b in pd.unique(banks[~pd.isna(banks)]):
+            groups[str(b)] = banks == b
+    out = {}
+    for name, m in groups.items():
+        yb, pb = y[m], p[m]
+        neg = pb[yb == 0]
+        if not len(neg) or not yb.sum():
+            continue
+        rows, prev = [], np.inf
+        for t in FP_TARGETS:
+            th = min(float(np.quantile(neg, 1 - t)), prev)  # a bigger budget never raises the bar
+            sel = pb >= th
+            # Isotonic scores are stepped: if a whole step sits on the threshold, step up past it.
+            if ((sel & (yb == 0)).sum() / len(neg)) > 1.5 * t and (pb > th).any():
+                sel = pb > th
+            if sel.any():
+                th = float(pb[sel].min())  # report the score that is actually applied
+            prev = th
+            rows.append({"fp_target": t, "threshold": th,
+                         "recall": float(yb[sel].sum() / yb.sum()),
+                         "precision": float(yb[sel].mean()) if sel.any() else None,
+                         "fp_per_10k_genuine": float(1e4 * (sel & (yb == 0)).sum() / (yb == 0).sum()),
+                         "frozen_per_10k_accounts": float(1e4 * sel.mean())})
+        out[name] = {"accounts": int(m.sum()), "mules": int(yb.sum()), "points": rows}
+    return out
+
+
 # --------------------------------------------------------------------------- training
 
 
@@ -245,6 +292,8 @@ def main() -> None:
     p.add_argument("--history-days", type=int, default=180)
     p.add_argument("--rounds", type=int, default=3000)
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--seeds", type=int, default=3,
+                   help="Average this many models with different seeds (analyse_errors: +0.016 AP, fewer false positives)")
     p.add_argument("--ablation", action="store_true", help="Also train one model per cumulative feature group")
     p.add_argument("--high-precision", type=float, default=0.5)
     p.add_argument("--friction-budget", type=float, default=0.005)
@@ -293,10 +342,17 @@ def main() -> None:
 
     # ---------------------------------------------------------------- main model
     log("training on train windows, early stopping on the validation window (AP)")
-    model = train(xtr, ytr, xva, yva, args.rounds, args.seed)
-    best_iter = model.best_iteration or model.current_iteration()
-    raw_va = model.predict(xva, num_iteration=best_iter)
-    metrics = {"validation": evaluate(yva, raw_va), "best_iteration": best_iter}
+    models, iters = [], []
+    for k in range(max(1, args.seeds)):
+        if k:
+            log(f"seed {k + 1} of {args.seeds}")
+        m = train(xtr, ytr, xva, yva, args.rounds, args.seed + k)
+        models.append(m)
+        iters.append(m.best_iteration or m.current_iteration())
+    model, best_iter = models[0], iters[0]
+    raw_va = np.mean([m.predict(xva, num_iteration=i) for m, i in zip(models, iters)], axis=0)
+    metrics = {"validation": evaluate(yva, raw_va), "best_iteration": best_iter, "seeds": len(models),
+               "best_iterations": iters}
     log(f"validation: {json.dumps({k: round(v, 4) if isinstance(v, float) else v for k, v in metrics['validation'].items()})}")
 
     if "s_bank_id" in va_fit:
@@ -307,7 +363,7 @@ def main() -> None:
     # ---------------------------------------------------------------- ablation
     ablation = []
     if args.ablation:
-        order = ["w_", "h_", "r_", "s_", "c_", "p_", "g_", "d_"]
+        order = ["w_", "h_", "r_", "s_", "c_", "p_", "g_", "l_", "d_"]
         for i in range(1, len(order) + 1):
             prefixes = tuple(order[:i])
             cols = [c for c in feats if c.startswith(prefixes)]
@@ -329,18 +385,27 @@ def main() -> None:
     cutoffs = choose_cutoffs(yva, cal_va, args.high_precision, args.friction_budget)
     metrics["cutoffs"] = cutoffs
     log(f"cut-offs: HIGH >= {cutoffs['high']['threshold']:.4f}  MEDIUM >= {cutoffs['medium']['threshold']:.4f}")
+    metrics["bank_operating_points"] = operating_points(
+        yva, cal_va, va_fit["s_bank_id"].astype("string").to_numpy() if "s_bank_id" in va_fit else None)
 
     # ---------------------------------------------------------------- refit + score eval windows
+    finals = [lambda x, m=m, i=i: m.predict(x, num_iteration=i) for m, i in zip(models, iters)]
     final = model
+    boosters = models
     if not args.no_refit:
-        log("refitting on train + validation windows")
+        log(f"refitting {len(models)} model(s) on train + validation windows")
         import lightgbm as lgb
 
         xall = pd.concat([xtr, xva], ignore_index=True)
         yall = np.concatenate([ytr, yva])
-        rounds = max(int(best_iter * (1 + len(yva) / max(len(ytr), 1))), 50)
-        log(f"  {len(yall):,} rows, {rounds} rounds (no progress output; a few minutes)")
-        final = lgb.train({**LGB_PARAMS, "seed": args.seed}, lgb.Dataset(xall, yall), num_boost_round=rounds)
+        dall = lgb.Dataset(xall, yall, free_raw_data=False)
+        boosters = []
+        for k, it in enumerate(iters):
+            rounds = max(int(it * (1 + len(yva) / max(len(ytr), 1))), 50)
+            log(f"  model {k + 1}: {len(yall):,} rows, {rounds} rounds (no progress output; a few minutes)")
+            boosters.append(lgb.train({**LGB_PARAMS, "seed": args.seed + k}, dall, num_boost_round=rounds))
+        final = boosters[0]
+        finals = [lambda x, b=b: b.predict(x) for b in boosters]
         log("  refit done")
 
     scored = []
@@ -349,7 +414,7 @@ def main() -> None:
             continue
         key = f.window_key.iloc[0]
         x = to_x(f, feats, cats)
-        raw = final.predict(x)
+        raw = np.mean([pred(x) for pred in finals], axis=0)
         cal = calibrator.predict(raw)
         tier = np.where(cal >= cutoffs["high"]["threshold"], "HIGH",
                         np.where(cal >= cutoffs["medium"]["threshold"], "MEDIUM", "LOW"))
@@ -375,12 +440,13 @@ def main() -> None:
         scores.to_parquet(out / "scores_eval.parquet", index=False)
 
     # Submission: one score per account; max over the evaluation windows. Ranking only matters for AP.
-    # Accounts flagged before a window are never flagged again in the training data, so it is not
-    # known whether the leaderboard counts them as positives. One file per policy; submit two and
-    # keep whichever scores higher on the public board:
-    #   prior_top    - known mules first      (right if the board labels "is a mule")
+    # UPLOAD prior_bottom. Accounts are never flagged twice, and the public board's numbers fix its
+    # positive rate: precision_top1% x 1% / recall_top1% = 0.27% of accounts for every team on
+    # 5 Dec 2025 - one quarter's new flags. Known mules (~0.6% of accounts) would push that above
+    # 0.6%, so they are negatives there and ranking them first fills the top with false positives.
+    #   prior_bottom - known mules last       (the board labels "newly flagged in the window")
     #   prior_model  - model score only
-    #   prior_bottom - known mules last       (right if the board labels "newly flagged in the window")
+    #   prior_top    - known mules first      (what the app does: a known mule is HIGH risk to pay)
     if len(scores):
         scope = None
         if ctx.table("sub_mule") is not None:
@@ -396,6 +462,7 @@ def main() -> None:
             sub.to_csv(out / f"submission_mule_accounts_prior_{name}.csv", index=False)
             if name == args.prior_flag_policy:
                 sub.to_csv(out / "submission_mule_accounts.csv", index=False)
+        log("leaderboard: upload submission_mule_accounts_prior_bottom.csv (known mules are not positives there)")
         if scope is not None:
             missing = (~scope.account_id.isin(scores.account_id)).sum()
             log(f"submission scope {len(scope):,} accounts; {missing:,} had no features (score 0); "
@@ -413,10 +480,12 @@ def main() -> None:
         "kind": "vajrasense-mule-v1",
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "booster": final.model_to_string(),
+        "boosters": [b.model_to_string() for b in boosters],  # average their predictions
         "feature_cols": feats,
         "categories": cats,
         "calibrator": calibrator,
         "cutoffs": {"high": cutoffs["high"]["threshold"], "medium": cutoffs["medium"]["threshold"]},
+        "bank_operating_points": metrics.get("bank_operating_points", {}),
         "metrics": metrics,
         "windows": {"train": args.train_windows, "valid": args.valid_window, "eval": args.eval_windows,
                     "label_lag_days": args.label_lag_days, "history_days": args.history_days},
@@ -469,6 +538,19 @@ def write_report(out: Path, args, windows, metrics, imp, skipped, scores, secs) 
         lines += ["", "_HIGH and MEDIUM collapsed to one threshold: the calibrated scores are too coarse at this "
                   "point (few validation positives, or precision never reaches the target). Lower "
                   "--high-precision or use more validation data before using three tiers._"]
+    ops = metrics.get("bank_operating_points") or {}
+    if ops:
+        lines += ["", "## Each bank picks its own threshold", "",
+                  "A score at or above the bank's threshold means the bank treats the account as a mule and "
+                  "freezes its debits for the period it chooses (1-2 hours). Rows: how many genuine accounts the "
+                  "bank accepts freezing by mistake. FP/10k = genuine accounts frozen per 10,000 genuine accounts.", "",
+                  "| bank | accounts | mules | genuine frozen budget | threshold | mules caught | precision | FP/10k | frozen/10k accounts |",
+                  "|---|---|---|---|---|---|---|---|---|"]
+        for b, d in ops.items():
+            for r in d["points"]:
+                lines.append(f"| {b} | {d['accounts']:,} | {d['mules']:,} | {r['fp_target']:.2%} | {r['threshold']:.4f} | "
+                             f"{f(r['recall'], True)} | {f(r['precision'], True)} | {r['fp_per_10k_genuine']:.1f} | "
+                             f"{r['frozen_per_10k_accounts']:.1f} |")
     if metrics.get("ablation"):
         lines += ["", "## Ablation (validation AP as feature groups are added)", "",
                   "| Feature groups | Features | AP | ROC-AUC |", "|---|---|---|---|"]

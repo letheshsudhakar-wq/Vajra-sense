@@ -132,10 +132,11 @@ def main(out: Path) -> None:
     w(d5 / "devices/bindings/part-0.parquet",
       [{"customer_id": c["customer_id"], "account_id": f"A{int(c['customer_id'][1:]):05d}", "device_id": f"D{k % 120}",
         "bind_ts": ts(date(2024, 4, 1), 500), "bind_reason": "new"} for k, c in enumerate(customers)])
+    # Like the real file: one hive partition per bank, month = months since 2024-04 (0..23).
     for b in BANKS:
-        w(d5 / f"network/{b}/month=2025-01/data.parquet",
-          [{"account_id": R.choice(accounts)["account_id"], "payee_ref": f"PR{R.randint(0, 299)}", "n_txn": 2, "amount": 900.0}
-           for _ in range(200)])
+        w(d5 / f"network/bank_id={b}/part-0.parquet",
+          [{"account_id": R.choice(accounts)["account_id"], "payee_ref": f"PR{R.randint(0, 299)}",
+            "month": R.randint(0, 23), "n_txn": 2, "amount": 900.0} for _ in range(3000)])
     w(d5 / "payees/payee_registry.parquet",
       [{"payee_ref": f"PR{k}", "bank_id": BANKS[k % 2], "payee_identifier": f"user{k}@ok", "payee_type": "person",
         "vpa_created_date": date(2024, 6, 1), "first_seen_ts": ts(date(2024, 6, 1), 300)} for k in range(300)])
@@ -151,11 +152,15 @@ def main(out: Path) -> None:
     (s5).mkdir(parents=True, exist_ok=True)
     (s5 / "README.md").write_text("fixture", encoding="utf-8")
     w(s5 / "payments_extract/month=2025-02/part-0.parquet",
-      [{"txn_id": t["txn_id"], "account_id": t["account_id"], "counterparty_account_id": R.choice(accounts)["account_id"]}
-       for t in R.sample(debits, 50)])
+      [{"txn_id": t["txn_id"], "ts": ts(date(2024, 10, 1), 360), "account_id": t["account_id"],
+        "direction": R.choice(["DEBIT", "CREDIT"]), "amount": 1500.0,
+        "counterparty_account_id": R.choice(accounts)["account_id"]} for t in R.sample(debits, 50)])
     w(s5 / "vpa_directory/vpa_directory.csv",
-      [{"account_id": accounts[k]["account_id"], "vpa": f"user{k}@ok"} for k in range(80)])
-    w(s5 / "scam_reports/scam_reports.csv", [{"report_id": "R1", "reporter_customer_id": "C00001"}])
+      [{"account_id": accounts[k]["account_id"], "vpa": f"user{k}@ok", "bank_id": accounts[k]["bank_id"],
+        "created_date": date(2024, 1, 1), "status": "active"} for k in range(80)])
+    w(s5 / "scam_reports/scam_reports.csv",
+      [{"report_id": f"R{k}", "reporter_customer_id": "C00001", "report_ts": ts(date(2024, 10, 1), 300),
+        "suspect_vpa": f"user{k}@ok"} for k in range(5)])
     print(f"fixture written to {out}")
 
 

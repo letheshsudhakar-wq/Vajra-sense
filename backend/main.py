@@ -60,6 +60,12 @@ MULE_KEY = "vajra-model:mule"
 MULE_META_KEY = "vajra-model:mule:meta"
 MULE_FIELD_HEX = 32
 MULE_META_TTL_S = 60.0
+# Each bank sets its own mule threshold and how long it freezes a mule's debits (RBIH: 1-2 hours).
+# Outside vajra:* so a demo reset keeps the banks' choices.
+BANK_POLICY_KEY = "vajra-config:bank-policy"
+FREEZE_MIN_MINUTES = 60
+FREEZE_MAX_MINUTES = 120
+DEFAULT_FREEZE_MINUTES = 60
 
 TAINT_DECAY = 0.75
 TAINT_EPSILON = 0.01
@@ -1023,6 +1029,7 @@ async def _get_node_state(r: aioredis.Redis, node_id: str) -> dict[str, Any]:
     outflow_15m = float(data.get("outflow_15m", total_sent))
     return {
         "exists": bool(data),
+        "bank_id": data.get("bank_id"),
         "taint": float(taint_raw),
         "hop_distance": int(hop_raw) if hop_raw is not None and hop_raw != "" else None,
         "trust_shield": float(data.get("trust_shield", 0.0)),
@@ -1044,7 +1051,9 @@ async def _get_node_state(r: aioredis.Redis, node_id: str) -> dict[str, Any]:
         "baseline_avg_amount": float(data["baseline_avg_amount"]) if "baseline_avg_amount" in data else None,
         "probationary": data.get("probationary") == "1",
         "live_ring": data.get("live_ring") or None,
-        "held": data.get("hold") == "1",
+        "held": _hold_active(data),
+        "hold_until": data.get("hold_until") if _hold_active(data) else None,
+        "hold_reason": data.get("hold_reason") if _hold_active(data) else None,
         "last_seen": data.get("last_seen"),
     }
 
@@ -1099,6 +1108,47 @@ def _mule_display_score(m: dict[str, Any]) -> float:
     if s >= med:
         return round(0.40 + 0.35 * (s - med) / max(hi - med, 1e-6), 4)
     return round(0.40 * s / max(med, 1e-6), 4)
+
+
+def _hold_active(data: dict[str, Any]) -> bool:
+    """A freeze lasts as long as the account's bank chose; after hold_until it lifts by itself."""
+    if data.get("hold") != "1":
+        return False
+    until = data.get("hold_until")
+    try:
+        return until is None or float(until) > time.time()
+    except (TypeError, ValueError):
+        return True
+
+
+async def _get_bank_policy(r: aioredis.Redis, bank_id: Optional[str]) -> dict[str, Any]:
+    """The bank's own mule threshold (on the calibrated mule probability) and freeze length.
+    Default threshold: the model's HIGH cut-off (50% precision on out-of-time validation)."""
+    bank = (bank_id or "").strip().upper() or "DEFAULT"
+    meta = await _get_mule_meta(r) or {}
+    default_th = float((meta.get("cutoffs") or {}).get("high", 0.5))
+    raw = await r.hget(BANK_POLICY_KEY, bank)
+    if raw:
+        pol = json.loads(raw)
+        return {"bank_id": bank, "mule_threshold": float(pol["mule_threshold"]),
+                "freeze_minutes": int(pol["freeze_minutes"]), "source": "bank",
+                "updated_at": pol.get("updated_at")}
+    return {"bank_id": bank, "mule_threshold": default_th, "freeze_minutes": DEFAULT_FREEZE_MINUTES,
+            "source": "default", "updated_at": None}
+
+
+async def _freeze_debits(r: aioredis.Redis, pprt: str, minutes: int, reason: str) -> dict[str, Any]:
+    """Freeze an account's outgoing payments for `minutes`. Never shortens an active freeze."""
+    key = _node_key(pprt)
+    cur = await r.hgetall(key)
+    until = time.time() + minutes * 60
+    if _hold_active(cur) and cur.get("hold_until"):
+        until = max(until, float(cur["hold_until"]))
+    now_iso = datetime.now(timezone.utc).isoformat()
+    await r.hset(key, mapping={"hold": "1", "hold_since": cur.get("hold_since") if _hold_active(cur) else now_iso,
+                               "hold_until": f"{until:.0f}", "hold_reason": reason})
+    return {"until": until, "until_iso": datetime.fromtimestamp(until, timezone.utc).isoformat(),
+            "minutes": minutes, "reason": reason}
 
 
 def _resolve_target_pprt(raw_identifier: str, explicit_token: Optional[str] = None) -> tuple[str, str]:
@@ -1201,7 +1251,7 @@ async def _ring_public(r: aioredis.Redis, ring_id: str) -> Optional[dict[str, An
         "ring_id": ring_id,
         "status": data.get("status", "forming"),
         "nodes": [
-            {"pprt": n, "label": _short_node_label(n, h), "bank_id": h.get("bank_id"), "held": h.get("hold") == "1"}
+            {"pprt": n, "label": _short_node_label(n, h), "bank_id": h.get("bank_id"), "held": _hold_active(h)}
             for n, h in zip(nodes, hashes)
         ],
         "edges": json.loads(data.get("edges", "[]")),
@@ -1318,11 +1368,15 @@ async def _track_relay(
         if target > prev:
             mapping.update({"taint": f"{target:.6f}", "taint_score": f"{target:.6f}", "last_tainted_at": now_iso})
         await r.hset(_node_key(n), mapping=mapping)
-    await r.hset(_node_key(dst), mapping={"hold": "1", "hold_since": now_iso})
+    holder_bank = await r.hget(_node_key(dst), "bank_id")
+    policy = await _get_bank_policy(r, holder_bank)
+    freeze = await _freeze_debits(r, dst, policy["freeze_minutes"], "live_mule_ring")
     held_total = float(data.get("amount_held", 0.0)) + amount
     await r.hset(key, mapping={
         "status": "alerted", "holder": dst, "amount_held": str(held_total),
         "trigger": data.get("trigger") or trigger or "",
+        "hold_until": freeze["until_iso"], "freeze_minutes": str(policy["freeze_minutes"]),
+        "holder_bank": policy["bank_id"],
     })
     ring = await _ring_public(r, ring_id)
     await broadcaster.publish(
@@ -1425,8 +1479,8 @@ async def tx_ingest(payload: TxIngestRequest) -> TxIngestResponse:
     event_ts = float(payload.ts) if payload.ts is not None else time.time()
 
     # A held account (live mule ring) cannot move money on: the payment is stopped, the money stays.
-    src_hold = await r.hmget(_node_key(src), ["hold", "live_ring", "taint"])
-    if src_hold[0] == "1":
+    src_hold = await r.hmget(_node_key(src), ["hold", "live_ring", "taint", "hold_until"])
+    if _hold_active({"hold": src_hold[0], "hold_until": src_hold[3]}):
         ring_id = src_hold[1]
         src_data = await r.hgetall(_node_key(src))
         await r.hsetnx(_node_key(dst), "bank_id", dst_bank)
@@ -1454,7 +1508,7 @@ async def tx_ingest(payload: TxIngestRequest) -> TxIngestResponse:
                 "sender_label": _short_node_label(src, src_data),
                 "receiver_label": _short_node_label(dst, dst_data),
                 "amount": payload.amount, "timestamp": now_iso, "ring": ring,
-                "message": f"Stopped INR {payload.amount:,.0f} leaving a held mule account.",
+                "message": f"Stopped INR {payload.amount:,.0f} leaving a frozen mule account.",
             },
             redis_client=r,
         )
@@ -1612,6 +1666,13 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
 
     # Mule model score from the banks' data (RBIH D1-D5), looked up by the payee's PPRT.
     mule = await _get_mule_score(r, dst_pprt)
+    # The payee's bank decides what counts as a mule: its own threshold, its own freeze length.
+    payee_bank = target_state.get("bank_id") or token_state.get("bank_id") or \
+        _resolve_home_bank(dst_pprt, raw_identifier=raw_target)[0]
+    bank_policy = await _get_bank_policy(r, payee_bank)
+    bank_freeze: Optional[dict[str, Any]] = None
+    if mule is not None and (mule["known_mule"] or mule["score"] >= bank_policy["mule_threshold"]):
+        bank_freeze = await _freeze_debits(r, dst_pprt, bank_policy["freeze_minutes"], "bank_mule_threshold")
 
     in_degree = max(target_state["in_degree"], token_state["in_degree"])
     out_degree = max(target_state["out_degree"], token_state["out_degree"])
@@ -1859,6 +1920,12 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
         base_score = min(1.0, max(blended_score, heuristic_score))
         combined = round(min(1.0, base_score + context_risk), 4)
 
+        if bank_freeze is not None:
+            reason_codes.append("BANK_THRESHOLD_FREEZE")
+            reasons.append(
+                f"Above {bank_policy['bank_id']}'s mule threshold: its outgoing payments are frozen for "
+                f"{bank_freeze['minutes']} minutes while the bank checks it"
+            )
         if mule is not None:
             if mule["known_mule"]:
                 reason_codes.append("BANK_FLAGGED_MULE_ACCOUNT")
@@ -1933,6 +2000,7 @@ async def risk_score(payload: RiskScoreRequest) -> RiskScoreResponse:
             if mule is not None
             else None
         ),
+        "bank_policy": {**bank_policy, "freeze": bank_freeze},
         "tenure_known": tenure_known,
         "ml_raw_prob": round(ml_raw_prob, 6) if ml_raw_prob is not None else None,
         "ml_risk": ml_risk,
@@ -2691,7 +2759,7 @@ async def get_graph_snapshot(
                     "model_probability": round(float(model["s"]), 6) if model else None,
                     "known_mule": known_mule,
                     "live_ring": data.get("live_ring") or None,
-                    "held": data.get("hold") == "1",
+                    "held": _hold_active(data),
                 }
             )
 
@@ -2828,6 +2896,43 @@ def _mule_view(nodes: list[dict[str, Any]], edges: list[dict[str, Any]], hops: i
             "hidden_edges": max(0, len(edges) - len(shown_edges)),
         },
     }
+
+
+class BankPolicyUpdate(BaseModel):
+    mule_threshold: float = Field(..., gt=0.0, lt=1.0,
+                                  description="Calibrated mule probability at or above which the bank treats an account as a mule")
+    freeze_minutes: int = Field(..., ge=FREEZE_MIN_MINUTES, le=FREEZE_MAX_MINUTES,
+                                description="How long the bank freezes the account's outgoing payments")
+
+
+@app.get("/v1/banks/policies")
+async def bank_policies() -> dict[str, Any]:
+    """Every bank's mule threshold and freeze length, plus the model's menu of operating points
+    (for each threshold: mules caught and genuine accounts frozen, on out-of-time validation)."""
+    r = _require_redis()
+    stored = await r.hkeys(BANK_POLICY_KEY)
+    banks = sorted({b for b, _ in _HOME_BANK_POOL} | {b for b in stored if b != "DEFAULT"})
+    meta = await _get_mule_meta(r) or {}
+    return {
+        "freeze_minutes_range": [FREEZE_MIN_MINUTES, FREEZE_MAX_MINUTES],
+        "model_cutoffs": meta.get("cutoffs"),
+        "policies": [await _get_bank_policy(r, b) for b in banks],
+        "operating_points": meta.get("bank_operating_points"),
+    }
+
+
+@app.put("/v1/banks/{bank_id}/policy")
+async def set_bank_policy(bank_id: str, payload: BankPolicyUpdate) -> dict[str, Any]:
+    r = _require_redis()
+    bank = bank_id.strip().upper()
+    if not bank or len(bank) > 32:
+        raise HTTPException(status_code=422, detail="bank_id must be 1-32 characters")
+    record = {"mule_threshold": payload.mule_threshold, "freeze_minutes": payload.freeze_minutes,
+              "updated_at": datetime.now(timezone.utc).isoformat()}
+    await r.hset(BANK_POLICY_KEY, bank, json.dumps(record))
+    policy = await _get_bank_policy(r, bank)
+    await broadcaster.publish("bank_policy_updated", policy, redis_client=r)
+    return policy
 
 
 @app.get("/v1/rings")

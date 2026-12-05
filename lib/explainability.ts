@@ -119,6 +119,12 @@ const REASON_DICTIONARY: Record<
     commandCentreText:
       "Live relay chain: received funds forwarded onward within 30 minutes (2+ relays, or 1 relay from a reported fraud or HIGH account). Holder's outgoing payments are held.",
   },
+  BANK_THRESHOLD_FREEZE: {
+    customerText:
+      "The recipient's bank treats this account as a likely money mule and has paused its outgoing payments for 1-2 hours while it checks.",
+    commandCentreText:
+      "Mule probability at or above the payee bank's own threshold; debits frozen for the bank's chosen period (60-120 min), lifts automatically.",
+  },
   PAYEE_NAME_LISTING_MISMATCH: {
     customerText:
       "Payee name does not match the QR code or listing.",

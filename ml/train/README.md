@@ -59,7 +59,17 @@ positives, so the run writes three files:
 | `submission_mule_accounts_prior_bottom.csv` | last | "newly flagged in the quarter" |
 | `submission_mule_accounts_prior_model.csv` | by model score | (fallback) |
 
-Upload `top` and `bottom`, and keep whichever scores higher on the public board.
+**Upload `prior_bottom`.** The public board settles it. For every team on 5 Dec, precision in the
+top 1% × 1% ÷ recall in the top 1% = **0.27% of accounts are positive**, which is about one quarter's
+new flags. Known mules are about 0.6% of accounts, so if they counted the rate would be above 0.6%.
+They are negatives (no account is flagged twice), and `prior_top` would put about 1,000 guaranteed
+false positives at the very top. The app still treats a known mule as HIGH risk to pay; that is
+`--prior-flag-policy top`, and it only affects `scores_eval.parquet`.
+
+**Banks pick their own threshold.** `report.md` has a table for each bank: for each share of genuine
+accounts the bank accepts freezing by mistake, it gives the threshold on the calibrated score, the
+share of mules caught, precision, and accounts frozen per 10,000. The same table is in
+`metrics.json` and in the model bundle (`bank_operating_points`) for the app.
 
 **Feature groups** (column prefix → group; used for the ablation table):
 
@@ -71,6 +81,7 @@ Upload `top` and `bottom`, and keep whichever scores higher on the public board.
 | `c_` | Customer and identity | KYC fields; records sharing PAN/Aadhaar/mobile/address; same person with a flagged account |
 | `p_` | Prior labels | alerts, liens, complaints, negative registry dated **before** the window |
 | `g_` | Graph | payers and payees shared with known mules, weighted by 1/degree so big merchants don't dominate |
+| `l_` | Mule layers | money flowing out of known mules and of UPI IDs victims reported, followed up to 3 hops across banks (network → payee_registry → S5 vpa_directory, plus S5 payments_extract). Merchants and payees with 25+ payers are hubs: kept, never expanded through. Inflow features are NULL when the account's UPI ID is unknown |
 | `d_` | Device and session (D3) | customers per device, recent bindings, mobile changes, call/screen-share share in sessions |
 
 **Leakage guards.**

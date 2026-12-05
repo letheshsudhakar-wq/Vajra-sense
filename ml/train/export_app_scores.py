@@ -120,6 +120,9 @@ def main() -> None:
         "validation": {k: bundle["metrics"]["validation"].get(k)
                        for k in ("average_precision", "roc_auc", "base_rate")},
         "reason_text": texts,
+        # Each bank's menu: threshold -> mules caught / genuine accounts frozen (validation quarter).
+        "bank_operating_points": bundle.get("bank_operating_points")
+        or bundle["metrics"].get("bank_operating_points"),
         "rows": int(len(out_df)),
         "tiers": out_df["tier"].value_counts().to_dict(),
     }
