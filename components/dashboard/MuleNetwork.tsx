@@ -5,6 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ZoomIn, ZoomOut, Maximize2, RotateCcw, ShieldAlert, CheckCircle2 } from "lucide-react";
 import { getApiMode, notifyHomeBank } from "@/lib/api";
 import { formatInr } from "@/lib/utils";
+import { PprtDirectorySearch } from "./PprtDirectorySearch";
 import type { RiskTier } from "@/types/api";
 
 const ForceGraph2D = dynamic(() => import("react-force-graph-2d"), {
@@ -597,6 +598,21 @@ export function MuleNetwork({
             </div>
           )}
         </div>
+
+        <PprtDirectorySearch
+          nodes={nodes}
+          selectedNodeId={selectedNode?.id ?? null}
+          onSelectNode={(node) => {
+            setSelectedNodeId(node.id);
+            const target = graphData.nodes.find((n) => n.id === node.id) as
+              | { x?: number; y?: number }
+              | undefined;
+            if (target && typeof target.x === "number" && typeof target.y === "number") {
+              fgRef.current?.centerAt(target.x, target.y, 400);
+              fgRef.current?.zoom(1.8, 400);
+            }
+          }}
+        />
       </div>
 
       {/* Selected Node Inspector */}
