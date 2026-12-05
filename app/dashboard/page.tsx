@@ -111,9 +111,11 @@ export default function DashboardPage() {
   const cascadeTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
   const cascadeAnimatingUntilRef = useRef(0);
 
-  const hydrateLiveGraph = useCallback(async () => {
-    if (!isLiveMode) return;
-    try {
+  const hydrateLiveGraph = useCallback(
+    async (options?: { force?: boolean }) => {
+      if (!isLiveMode) return;
+      if (!options?.force && Date.now() < cascadeAnimatingUntilRef.current) return;
+      try {
       const snapshot = await fetchGraphSnapshot("live", { view: viewMode, hops: 3 });
       setServerSummary(snapshot.summary ?? null);
       if (typeof snapshot.cascade_enabled === "boolean") {
@@ -290,6 +292,7 @@ export default function DashboardPage() {
       if (typeof d.cascade_enabled === "boolean") {
         setCascadeEnabled(d.cascade_enabled);
       }
+      void hydrateLiveGraph({ force: true });
       return;
     }
 
@@ -303,7 +306,7 @@ export default function DashboardPage() {
       if (typeof d.cascade_enabled === "boolean") {
         setCascadeEnabled(d.cascade_enabled);
       }
-      void hydrateLiveGraph();
+      void hydrateLiveGraph({ force: true });
       return;
     }
 
@@ -454,18 +457,25 @@ export default function DashboardPage() {
           const map = new Map(prev.map((n) => [n.id, n]));
           const existingSrc = map.get(src);
           const inferredSrcLayer =
-            existingSrc?.layer ?? (hop === 1 ? 0 : hop === 2 ? 1 : hop === 3 ? 2 : undefined);
+            typeof d.src_layer === "number"
+              ? d.src_layer
+              : existingSrc?.layer ?? (hop === 1 ? 0 : hop === 2 ? 1 : hop === 3 ? 2 : 0);
           map.set(src, {
             id: src,
             label: existingSrc?.label ?? senderLabel,
             pprt: shortPprt(src),
             role: existingSrc?.role ?? "Sender",
             bankNode: existingSrc?.bankNode ?? "Live Switch",
+            bankId: existingSrc?.bankId ?? null,
+            branchIfsc: existingSrc?.branchIfsc ?? null,
+            maskedBranchIfsc: existingSrc?.maskedBranchIfsc ?? null,
             riskTier: existingSrc?.riskTier ?? (senderTaint >= 0.75 ? "HIGH" : senderTaint >= 0.4 ? "MEDIUM" : "LOW"),
             riskScore: existingSrc?.riskScore ?? senderTaint,
             taintScore: Math.max(existingSrc?.taintScore ?? 0, senderTaint),
             passthrough15m: existingSrc?.passthrough15m ?? null,
             hopsToFlagged: existingSrc?.hopsToFlagged ?? null,
+            totalInflow: existingSrc?.totalInflow ?? 0,
+            totalOutflow: (existingSrc?.totalOutflow ?? 0) + amount,
             layer: inferredSrcLayer,
             reasonCodes: existingSrc?.reasonCodes ?? [],
             lastUpdated: timeSource ?? new Date().toISOString(),
@@ -473,18 +483,26 @@ export default function DashboardPage() {
           });
 
           const existingDst = map.get(dst);
-          const inferredDstLayer = existingDst?.layer ?? hop;
+          const inferredDstLayer =
+            typeof d.dst_layer === "number"
+              ? d.dst_layer
+              : existingDst?.layer ?? Math.min(3, Math.max(1, hop));
           map.set(dst, {
             id: dst,
             label: existingDst?.label ?? receiverLabel,
             pprt: shortPprt(dst),
             role: existingDst?.role ?? "Recipient",
             bankNode: existingDst?.bankNode ?? "Live Switch",
+            bankId: existingDst?.bankId ?? null,
+            branchIfsc: existingDst?.branchIfsc ?? null,
+            maskedBranchIfsc: existingDst?.maskedBranchIfsc ?? null,
             riskTier: existingDst?.riskTier && existingDst.riskTier !== "LOW" ? existingDst.riskTier : riskTier,
             riskScore: existingDst?.riskScore ?? taintScore,
             taintScore: Math.max(existingDst?.taintScore ?? 0, taintScore),
             passthrough15m: existingDst?.passthrough15m ?? null,
             hopsToFlagged: existingDst?.hopsToFlagged ?? null,
+            totalInflow: (existingDst?.totalInflow ?? 0) + amount,
+            totalOutflow: existingDst?.totalOutflow ?? 0,
             layer: inferredDstLayer,
             reasonCodes: existingDst?.reasonCodes ?? [],
             lastUpdated: timeSource ?? new Date().toISOString(),
@@ -539,18 +557,15 @@ export default function DashboardPage() {
         });
       };
 
+      // Pause 4s background polling for 2000ms after any tx_ingested event so staggered hop animations never overwrite
+      cascadeAnimatingUntilRef.current = Math.max(
+        cascadeAnimatingUntilRef.current,
+        Date.now() + 2000
+      );
       const delayMs = hop >= 3 ? 800 : hop === 2 ? 400 : 0;
       if (delayMs === 0) {
-        cascadeAnimatingUntilRef.current = Math.max(
-          cascadeAnimatingUntilRef.current,
-          Date.now() + 1100
-        );
         applyTxIngestedHop();
       } else {
-        cascadeAnimatingUntilRef.current = Math.max(
-          cascadeAnimatingUntilRef.current,
-          Date.now() + delayMs + 350
-        );
         const timer = setTimeout(() => {
           cascadeTimersRef.current = cascadeTimersRef.current.filter((t) => t !== timer);
           applyTxIngestedHop();
@@ -567,8 +582,8 @@ export default function DashboardPage() {
 
   // Mule layers: risky accounts and 1-3 payments around them; everything else folded into counts.
   const muleView = useMemo(
-    () => (viewMode === "mule" ? computeMuleView(graphNodes, graphLinks, 3) : null),
-    [viewMode, graphNodes, graphLinks]
+    () => (viewMode === "mule" ? computeMuleView(graphNodes, graphLinks, 3, { cascadeEnabled }) : null),
+    [viewMode, graphNodes, graphLinks, cascadeEnabled]
   );
   const muleSummary = useMemo(() => {
     if (!muleView) return null;
@@ -712,7 +727,7 @@ export default function DashboardPage() {
       }));
 
       if (apiMode === "live") {
-        await hydrateLiveGraph();
+        await hydrateLiveGraph({ force: true });
       } else {
         const txId = res.tx_ids[0] || `SIM-${Date.now().toString().slice(-6)}`;
         setTxRows((prev) => [
@@ -759,6 +774,9 @@ export default function DashboardPage() {
     try {
       const res = await setCascadeMode(target, apiMode);
       setCascadeEnabled(Boolean(res.cascade_enabled));
+      if (apiMode === "live") {
+        await hydrateLiveGraph({ force: true });
+      }
     } catch {
       setCascadeEnabled(!target);
     } finally {
@@ -782,7 +800,7 @@ export default function DashboardPage() {
           cancelledPayments: 0,
           sampleLatencyMs: 0,
         });
-        await hydrateLiveGraph();
+        await hydrateLiveGraph({ force: true });
       } catch {
         // Keep dashboard interactive if backend is restarting
       } finally {

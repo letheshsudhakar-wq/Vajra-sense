@@ -870,6 +870,24 @@ def _mask_ifsc(ifsc: str) -> str:
 
 DEMO_PERSONAS_SPEC: list[dict[str, Any]] = [
     {
+        "name": "Persona 0 (Demo Payer)",
+        "identifier": "arjun.nair@okicici",
+        "taint_score": 0.0,
+        "trust_shield": 0.0,
+        "hops_to_flagged": 99,
+        "mule_layer": 0,
+        "inflow_15m": 0.0,
+        "outflow_15m": 0.0,
+        "tx_count": 0,
+        "tenure_days": 730.0,
+        "baseline_avg_amount": 1500.0,
+        "device_account_count": 1,
+        "mulehunter_flag": False,
+        "bank_id": "ICICI",
+        "branch_ifsc": "ICIC0000412",
+        "expected_risk": "LOW (Demo Origin Payer)",
+    },
+    {
         "name": "Persona 1 (Clean Merchant)",
         "identifier": "merchant@upi",
         "taint_score": 0.0,
@@ -1732,6 +1750,8 @@ async def _record_cascade_hop(
             "receiver_label": receiver_label,
             "amount": amount,
             "hop": hop,
+            "src_layer": src_layer,
+            "dst_layer": dst_layer,
             "risk_tier": risk_tier,
             "taint_score": taint_rounded,
             "timestamp": now_iso,
@@ -3232,12 +3252,18 @@ async def get_graph_snapshot(
     edges.sort(key=lambda e: e.get("timestamp") or "", reverse=True)
     if view == "all":
         return {"nodes": nodes, "edges": edges[:limit], "cascade_enabled": cascade_enabled}
-    mule_payload = _mule_view(nodes, edges, hops=hops, limit=limit)
+    mule_payload = _mule_view(nodes, edges, hops=hops, limit=limit, cascade_enabled=cascade_enabled)
     mule_payload["cascade_enabled"] = cascade_enabled
     return mule_payload
 
 
-def _mule_view(nodes: list[dict[str, Any]], edges: list[dict[str, Any]], hops: int, limit: int) -> dict[str, Any]:
+def _mule_view(
+    nodes: list[dict[str, Any]],
+    edges: list[dict[str, Any]],
+    hops: int,
+    limit: int,
+    cascade_enabled: bool = False,
+) -> dict[str, Any]:
     """Keep risky accounts (seeds) and the accounts within `hops` payments of them; fold the rest
     into counts. Hubs (merchants with many counterparties) are shown but not expanded through."""
     neighbours: dict[str, set[str]] = {}
@@ -3246,12 +3272,15 @@ def _mule_view(nodes: list[dict[str, Any]], edges: list[dict[str, Any]], hops: i
         neighbours.setdefault(e["target"], set()).add(e["source"])
     by_id = {n["id"]: n for n in nodes}
 
+    include_cascade_topology = cascade_enabled or len(edges) == 0
+
     def is_seed(n: dict[str, Any]) -> bool:
         return (
             n["risk_tier"] in ("HIGH", "MEDIUM")
             or bool(n.get("live_ring"))
             or bool(n.get("held"))
             or bool(n.get("known_mule"))
+            or (include_cascade_topology and n.get("layer") in (0, 1, 2, 3))
         )
 
     layer: dict[str, int] = {n["id"]: 0 for n in nodes if is_seed(n)}
@@ -3274,7 +3303,8 @@ def _mule_view(nodes: list[dict[str, Any]], edges: list[dict[str, Any]], hops: i
             continue
         degree = len(neighbours.get(node_id, ()))
         hidden = sum(1 for nb in neighbours.get(node_id, ()) if nb not in layer)
-        effective_layer = n.get("layer") if n.get("layer") is not None else lay
+        explicit_layer = n.get("layer")
+        effective_layer = explicit_layer if explicit_layer is not None else (lay if lay > 0 else None)
         shown_nodes.append({**n, "layer": effective_layer, "is_hub": degree >= HUB_MIN_DEGREE and lay > 0,
                             "hidden_neighbours": hidden})
     shown_edges = [e for e in edges if e["source"] in layer and e["target"] in layer]

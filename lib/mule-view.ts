@@ -29,7 +29,8 @@ export function isMuleSeed(n: GraphNode): boolean {
 export function computeMuleView(
   nodes: GraphNode[],
   links: GraphLink[],
-  hops = 3
+  hops = 3,
+  options?: { cascadeEnabled?: boolean }
 ): { nodes: GraphNode[]; links: GraphLink[]; summary: MuleViewSummary } {
   const neighbours = new Map<string, Set<string>>();
   const add = (a: string, b: string) => {
@@ -42,8 +43,13 @@ export function computeMuleView(
     add(l.target, l.source);
   }
 
+  const includeCascadeTopology = Boolean(options?.cascadeEnabled) || links.length === 0;
   const layer = new Map<string, number>();
-  for (const n of nodes) if (isMuleSeed(n)) layer.set(n.id, 0);
+  for (const n of nodes) {
+    if (isMuleSeed(n) || (includeCascadeTopology && typeof n.layer === "number")) {
+      layer.set(n.id, 0);
+    }
+  }
   let frontier = Array.from(layer.keys());
   for (let depth = 1; depth <= hops; depth++) {
     const next: string[] = [];
@@ -68,7 +74,7 @@ export function computeMuleView(
     for (const nb of nbs) if (!layer.has(nb)) hidden++;
     shownNodes.push({
       ...n,
-      layer: lay,
+      layer: typeof n.layer === "number" ? n.layer : lay > 0 ? lay : undefined,
       isHub: n.isHub ?? (nbs.size >= HUB_MIN_DEGREE && lay > 0),
       // The server may know about neighbours this client never received.
       hiddenNeighbours: Math.max(hidden, n.hiddenNeighbours ?? 0),
@@ -80,7 +86,7 @@ export function computeMuleView(
     nodes: shownNodes,
     links: shownLinks,
     summary: {
-      seeds: shownNodes.filter((n) => n.layer === 0).length,
+      seeds: shownNodes.filter((n) => isMuleSeed(n)).length,
       shownNodes: shownNodes.length,
       hiddenNodes: nodes.length - shownNodes.length,
       shownLinks: shownLinks.length,

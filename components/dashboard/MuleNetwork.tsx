@@ -307,23 +307,23 @@ export function MuleNetwork({
     }
 
     const columnCount = Math.max(4, ...Array.from(layerBuckets.keys()).map((k) => k + 1));
-    const columnGap = columnCount > 4 ? 150 : 160;
+    const columnGap = columnCount > 4 ? 155 : 175;
     const positionedNodes = nodes.map((n) => {
       const layer = columnOf(n);
       const bucket = layerBuckets.get(layer) ?? [n];
       const idx = Math.max(0, bucket.findIndex((item) => item.id === n.id));
       const count = bucket.length;
       const baseX = (layer - (columnCount - 1) / 2) * columnGap;
-      const verticalSpread = 115;
+      const verticalSpread = count > 1 ? Math.max(96, Math.min(130, 290 / (count - 1))) : 0;
       const y = (idx - (count - 1) / 2) * verticalSpread;
-      const arcAngle = count > 1 ? ((idx / (count - 1)) - 0.5) * Math.PI * 0.65 : 0;
-      const x = baseX + Math.sin(arcAngle) * 26;
-      return { ...n, x, y };
+      const pinLayered = typeof n.layer === "number" || viewMode === "mule";
+      return pinLayered ? { ...n, x: baseX, y, fx: baseX, fy: y } : { ...n, x: baseX, y };
     });
 
+    const nodeIdSet = new Set(positionedNodes.map((n) => n.id));
     return {
       nodes: positionedNodes,
-      links: links.map((l) => ({ ...l })),
+      links: links.filter((l) => nodeIdSet.has(l.source) && nodeIdSet.has(l.target)).map((l) => ({ ...l })),
     };
   }, [nodes, links, isDemoTopology, viewMode]);
 
@@ -348,7 +348,7 @@ export function MuleNetwork({
     }
   }, [graphData, isDemoTopology]);
 
-  const hasInitialFitRef = useRef(false);
+  const lastFitSigRef = useRef<string>("");
 
   const fitGraph = useCallback(() => {
     if (!fgRef.current) return;
@@ -367,11 +367,16 @@ export function MuleNetwork({
   }, []);
 
   useEffect(() => {
-    if (nodes.length === 0 || hasInitialFitRef.current) return;
-    hasInitialFitRef.current = true;
-    const timer = setTimeout(() => fitGraph(), 120);
+    if (nodes.length === 0) {
+      lastFitSigRef.current = "";
+      return;
+    }
+    const sig = `${nodes.length}:${links.length > 0 ? 1 : 0}:${viewMode}`;
+    if (lastFitSigRef.current === sig) return;
+    lastFitSigRef.current = sig;
+    const timer = setTimeout(() => fitGraph(), 140);
     return () => clearTimeout(timer);
-  }, [nodes.length, fitGraph]);
+  }, [nodes.length, links.length, viewMode, fitGraph]);
 
   const getNodeColor = (tier: RiskTier) => {
     if (tier === "HIGH") return "#EF4444";
