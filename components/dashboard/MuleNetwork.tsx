@@ -5,7 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ZoomIn, ZoomOut, Maximize2, RotateCcw, ShieldAlert, CheckCircle2, Lock } from "lucide-react";
 import { getApiMode, notifyHomeBank } from "@/lib/api";
 import { formatInr } from "@/lib/utils";
-import { computeFlowColumns, type MuleViewSummary } from "@/lib/mule-view";
+import { computeFlowColumns, resolveCascadeLayer, type MuleViewSummary } from "@/lib/mule-view";
 import { PprtDirectorySearch } from "./PprtDirectorySearch";
 import type { GraphViewMode, LiveRing, RiskTier } from "@/types/api";
 
@@ -292,12 +292,15 @@ export function MuleNetwork({
     }
 
     // Columns follow explicit cascade layer (0=Payer, 1=L1 Entry, 2=L2 Split, 3=L3 Cashout)
-    // left -> right whenever present; otherwise compute flow columns or hop layer.
+    // left -> right across the canvas width, never collapsing HIGH mules into column 0.
     const flowColumns = viewMode === "mule" ? computeFlowColumns(nodes, links) : null;
-    const columnOf = (node: GraphNode) =>
-      typeof node.layer === "number" && Number.isFinite(node.layer)
-        ? Math.min(3, Math.max(0, Math.round(node.layer)))
-        : (flowColumns?.get(node.id) ?? getHopLayer(node, links));
+    const columnOf = (node: GraphNode) => {
+      const explicitOrInferred = resolveCascadeLayer(node, links);
+      if (explicitOrInferred !== undefined) return explicitOrInferred;
+      const flowCol = flowColumns?.get(node.id);
+      if (typeof flowCol === "number" && flowCol > 0) return Math.min(3, flowCol);
+      return getHopLayer(node, links);
+    };
     const layerBuckets = new Map<number, GraphNode[]>();
     for (const node of nodes) {
       const layer = columnOf(node);
@@ -307,17 +310,17 @@ export function MuleNetwork({
     }
 
     const columnCount = Math.max(4, ...Array.from(layerBuckets.keys()).map((k) => k + 1));
-    const columnGap = columnCount > 4 ? 155 : 175;
+    const columnGap = columnCount > 4 ? 170 : 200;
     const positionedNodes = nodes.map((n) => {
       const layer = columnOf(n);
       const bucket = layerBuckets.get(layer) ?? [n];
       const idx = Math.max(0, bucket.findIndex((item) => item.id === n.id));
       const count = bucket.length;
       const baseX = (layer - (columnCount - 1) / 2) * columnGap;
-      const verticalSpread = count > 1 ? Math.max(96, Math.min(130, 290 / (count - 1))) : 0;
+      const verticalSpread = count > 1 ? Math.max(105, Math.min(135, 300 / (count - 1))) : 0;
       const y = (idx - (count - 1) / 2) * verticalSpread;
-      const pinLayered = typeof n.layer === "number" || viewMode === "mule";
-      return pinLayered ? { ...n, x: baseX, y, fx: baseX, fy: y } : { ...n, x: baseX, y };
+      const pinLayered = resolveCascadeLayer(n, links) !== undefined || viewMode === "mule";
+      return pinLayered ? { ...n, layer, x: baseX, y, fx: baseX, fy: y } : { ...n, x: baseX, y };
     });
 
     const nodeIdSet = new Set(positionedNodes.map((n) => n.id));
@@ -609,26 +612,27 @@ export function MuleNetwork({
               const color = getNodeColor(node.riskTier);
               const isSelected = selectedNode ? node.id === selectedNode.id : false;
               const demoMeta = DEMO_POSITIONS[node.id];
+              const resolvedLayer = resolveCascadeLayer(node, links);
               const layerTag =
-                node.layer === 1
+                resolvedLayer === 1
                   ? "L1 ENTRY"
-                  : node.layer === 2
+                  : resolvedLayer === 2
                     ? "L2 SPLIT"
-                    : node.layer === 3
+                    : resolvedLayer === 3
                       ? "L3 CASHOUT"
-                      : node.layer === 0
-                        ? "PAYER"
+                      : resolvedLayer === 0
+                        ? "L0 PAYER"
                         : null;
               const shortId =
                 demoMeta?.shortId ??
-                (node.layer === 1
+                (resolvedLayer === 1
                   ? "L1"
-                  : node.layer === 2
+                  : resolvedLayer === 2
                     ? "L2"
-                    : node.layer === 3
+                    : resolvedLayer === 3
                       ? "L3"
-                      : node.layer === 0
-                        ? "U"
+                      : resolvedLayer === 0
+                        ? "L0"
                         : node.id.slice(0, 2).toUpperCase());
               const hopText =
                 demoMeta?.hopText ??

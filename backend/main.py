@@ -1605,7 +1605,46 @@ async def oprf_evaluate(payload: OPRFEvaluateRequest) -> OPRFEvaluateResponse:
     )
 
 
-_CASCADE_ENTRY_IDENTIFIERS = ("mule.b@upi", "sleeper.mule@upi")
+_CASCADE_ENTRY_IDENTIFIERS = ("mule.b@upi", "sleeper.mule@upi", "rohan.traders@okaxis")
+
+
+def _infer_node_layer(
+    node_id: str,
+    data: dict[str, str],
+    risk_tier: str,
+    out_deg: int = 0,
+    is_known_mule: bool = False,
+) -> Optional[int]:
+    """Resolve deterministic cascade layer (0=Payer, 1=L1 Entry, 2=L2 Split, 3=L3 Cashout)."""
+    raw_layer = data.get("mule_layer") or data.get("layer")
+    if raw_layer is not None and str(raw_layer).strip() != "":
+        try:
+            return max(0, min(3, int(raw_layer)))
+        except ValueError:
+            pass
+
+    label = (data.get("persona") or "").lower()
+    if any(tok in label for tok in ("kingpin", "cash-out", "cashout", "layer 3")):
+        return 3
+    if any(tok in label for tok in ("layer 2", "aggregator", "persona 3", "layering node c")):
+        return 2
+    if any(tok in label for tok in ("persona 2", "mule b", "sleeper mule", "rohan traders")):
+        return 1
+    if any(tok in label for tok in ("demo payer", "victim", "customer")):
+        return 0
+
+    if node_id in {_derive_oprf_token("kingpin.e@upi")}:
+        return 3
+    if node_id in {_derive_oprf_token("mule.c@upi"), _derive_oprf_token("mule.d@upi")}:
+        return 2
+    if node_id in {_derive_oprf_token(i) for i in _CASCADE_ENTRY_IDENTIFIERS}:
+        return 1
+
+    if risk_tier == "HIGH" or is_known_mule:
+        return 1
+    if out_deg > 0 and risk_tier == "LOW":
+        return 0
+    return None
 
 
 async def _record_cascade_hop(
@@ -1788,8 +1827,39 @@ async def tx_ingest(payload: TxIngestRequest) -> TxIngestResponse:
     repeat_payee = bool(await r.sismember(_out_edges_key(src), dst))
 
     entry_mule_pprts = {_derive_oprf_token(ident) for ident in _CASCADE_ENTRY_IDENTIFIERS}
+    cascade_downstream_pprts = {
+        _derive_oprf_token("mule.c@upi"),
+        _derive_oprf_token("mule.d@upi"),
+        _derive_oprf_token("kingpin.e@upi"),
+    }
     dst_node_meta = await r.hgetall(_node_key(dst))
-    is_layer1_entry_mule = dst in entry_mule_pprts or dst_node_meta.get("mule_layer") == "1"
+    dst_taint_val = float(dst_node_meta.get("taint") or dst_node_meta.get("taint_score") or 0.0)
+    dst_trust_shield = float(dst_node_meta.get("trust_shield", 0.0))
+    dst_mule_score = await _get_mule_score(r, dst)
+    dst_is_high_risk = bool(
+        dst_trust_shield < 0.8
+        and dst not in cascade_downstream_pprts
+        and dst_node_meta.get("mule_layer") not in ("2", "3")
+        and (
+            dst_taint_val >= 0.70
+            or dst_node_meta.get("mulehunter_flag") == "1"
+            or payload.is_fraud
+            or (payload.source_taint is not None and payload.source_taint >= 0.70)
+            or (
+                dst_mule_score is not None
+                and (
+                    dst_mule_score["known_mule"]
+                    or dst_mule_score["tier"] == "HIGH"
+                    or _mule_display_score(dst_mule_score) >= 0.70
+                )
+            )
+        )
+    )
+    is_layer1_entry_mule = (
+        dst in entry_mule_pprts
+        or dst_node_meta.get("mule_layer") == "1"
+        or dst_is_high_risk
+    )
 
     # A held account (live mule ring) cannot move the held money on: the payment is stopped.
     # Under a lien only the traced amount is locked; money received after the hold stays usable.
@@ -3142,8 +3212,14 @@ async def get_graph_snapshot(
                 branch_ifsc=data.get("branch_ifsc"),
             )
             short_pprt = f"pprt_{node_id[:8]}...{node_id[-4:]}" if len(node_id) > 16 else node_id
-            node_layer_raw = data.get("mule_layer") or data.get("layer")
-            node_layer = int(node_layer_raw) if node_layer_raw is not None and node_layer_raw != "" else None
+            out_deg_count = int(await r.scard(_out_edges_key(node_id)) or 0)
+            node_layer = _infer_node_layer(
+                node_id,
+                data,
+                risk_tier=risk_tier,
+                out_deg=out_deg_count,
+                is_known_mule=known_mule,
+            )
             nodes.append(
                 {
                     "id": node_id,

@@ -21,6 +21,33 @@ export function isMuleSeed(n: GraphNode): boolean {
   );
 }
 
+export function resolveCascadeLayer(n: GraphNode, links: GraphLink[] = []): number | undefined {
+  if (typeof n.layer === "number" && Number.isFinite(n.layer)) {
+    return Math.min(3, Math.max(0, Math.round(n.layer)));
+  }
+  const label = (n.label || "").toLowerCase();
+  if (label.includes("kingpin") || label.includes("cash-out") || label.includes("cashout") || label.includes("layer 3")) {
+    return 3;
+  }
+  if (label.includes("layer 2") || label.includes("aggregator") || label.includes("persona 3") || label.includes("layering node c")) {
+    return 2;
+  }
+  if (label.includes("persona 2") || label.includes("mule b") || label.includes("sleeper mule") || label.includes("rohan traders")) {
+    return 1;
+  }
+  if (label.includes("demo payer") || label.includes("victim") || label.includes("customer")) {
+    return 0;
+  }
+  if (n.riskTier === "HIGH" || n.knownMule) {
+    return 1;
+  }
+  const paysInto = links.some((l) => l.source === n.id);
+  if (paysInto && n.riskTier === "LOW") {
+    return 0;
+  }
+  return undefined;
+}
+
 /**
  * Keep the risky accounts and the accounts within `hops` payments of them; fold everything else
  * into counts. Same rules as GET /v1/graph?view=mule, applied to the live graph on the client so
@@ -44,20 +71,29 @@ export function computeMuleView(
   }
 
   const includeCascadeTopology = Boolean(options?.cascadeEnabled) || links.length === 0;
-  const layer = new Map<string, number>();
+  const bfsLayer = new Map<string, number>();
   for (const n of nodes) {
-    if (isMuleSeed(n) || (includeCascadeTopology && typeof n.layer === "number")) {
-      layer.set(n.id, 0);
+    const resolved = resolveCascadeLayer(n, links);
+    if (isMuleSeed(n) || (includeCascadeTopology && resolved !== undefined)) {
+      bfsLayer.set(n.id, 0);
     }
   }
-  let frontier = Array.from(layer.keys());
+  // Ensure every hop 1..3 cascade link endpoint remains visible in Mule layers mode
+  for (const l of links) {
+    if (typeof l.hop === "number" && l.hop >= 1 && l.hop <= 3) {
+      if (!bfsLayer.has(l.source)) bfsLayer.set(l.source, 0);
+      if (!bfsLayer.has(l.target)) bfsLayer.set(l.target, 0);
+    }
+  }
+
+  let frontier = Array.from(bfsLayer.keys());
   for (let depth = 1; depth <= hops; depth++) {
     const next: string[] = [];
     for (const id of frontier) {
       if (depth > 1 && (neighbours.get(id)?.size ?? 0) >= HUB_MIN_DEGREE) continue;
       for (const nb of neighbours.get(id) ?? []) {
-        if (!layer.has(nb)) {
-          layer.set(nb, depth);
+        if (!bfsLayer.has(nb)) {
+          bfsLayer.set(nb, depth);
           next.push(nb);
         }
       }
@@ -67,20 +103,21 @@ export function computeMuleView(
 
   const shownNodes: GraphNode[] = [];
   for (const n of nodes) {
-    const lay = layer.get(n.id);
+    const lay = bfsLayer.get(n.id);
     if (lay === undefined) continue;
     const nbs = neighbours.get(n.id) ?? new Set<string>();
     let hidden = 0;
-    for (const nb of nbs) if (!layer.has(nb)) hidden++;
+    for (const nb of nbs) if (!bfsLayer.has(nb)) hidden++;
+    const resolved = resolveCascadeLayer(n, links);
     shownNodes.push({
       ...n,
-      layer: typeof n.layer === "number" ? n.layer : lay > 0 ? lay : undefined,
+      layer: resolved ?? (lay > 0 ? lay : undefined),
       isHub: n.isHub ?? (nbs.size >= HUB_MIN_DEGREE && lay > 0),
       // The server may know about neighbours this client never received.
       hiddenNeighbours: Math.max(hidden, n.hiddenNeighbours ?? 0),
     });
   }
-  const shownLinks = links.filter((l) => layer.has(l.source) && layer.has(l.target));
+  const shownLinks = links.filter((l) => bfsLayer.has(l.source) && bfsLayer.has(l.target));
 
   return {
     nodes: shownNodes,
