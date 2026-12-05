@@ -65,9 +65,14 @@ export function useEventStream(
               ? "RISK_SCORE"
               : parsed?.type === "tx_ingested"
                 ? "TX_INGEST"
-                : parsed?.type === "SCAM_REPORTED" || parsed?.type === "TOKEN_PUBLISHED"
+                : parsed?.type === "SCAM_REPORTED" ||
+                    parsed?.type === "TOKEN_PUBLISHED" ||
+                    parsed?.type === "SCAM_ABORTED"
                   ? "TAINT_PROPAGATE"
-                  : parsed?.type === "live_ring_detected" || parsed?.type === "live_ring_extended"
+                  : parsed?.type === "live_ring_detected" ||
+                      parsed?.type === "live_ring_extended" ||
+                      parsed?.type === "DPIP_FREEZE_REVOKED" ||
+                      parsed?.type === "DPIP_DISPUTE_RAISED"
                     ? "LIVE_RING"
                     : parsed?.type === "payment_held"
                       ? "PAYMENT_HELD"

@@ -1295,8 +1295,10 @@ async def _freeze_debits(
     elif lien_amount is None:
         mapping["lien_amount"] = ""  # full freeze
     await r.hset(key, mapping=mapping)
-    return {"until": until, "until_iso": datetime.fromtimestamp(until, timezone.utc).isoformat(),
-            "minutes": minutes, "reason": reason}
+    freeze_info = {"until": until, "until_iso": datetime.fromtimestamp(until, timezone.utc).isoformat(),
+                   "minutes": minutes, "reason": reason}
+    await r.set(f"vajra:freeze:{pprt}", json.dumps(freeze_info), ex=max(60, int(minutes * 60)))
+    return freeze_info
 
 
 def _resolve_target_pprt(raw_identifier: str, explicit_token: Optional[str] = None) -> tuple[str, str]:
@@ -3361,8 +3363,11 @@ async def get_graph_snapshot(
 
             model = json.loads(raw_score) if raw_score else None
             model_tier = model["t"] if model else None
-            known_mule = bool(model and model.get("k"))
-            if known_mule:
+            is_dpip_revoked = data.get("dpip_revoked") == "1"
+            known_mule = False if is_dpip_revoked else bool(model and model.get("k"))
+            if is_dpip_revoked:
+                risk_tier = "LOW"
+            elif known_mule:
                 risk_tier = "HIGH"
             elif model_tier and trust_shield < 0.8 and rank[model_tier] > rank[risk_tier]:
                 risk_tier = model_tier
@@ -3416,7 +3421,9 @@ async def get_graph_snapshot(
                     "model_probability": round(float(model["s"]), 6) if model else None,
                     "known_mule": known_mule,
                     "live_ring": data.get("live_ring") or None,
-                    "held": _hold_active(data),
+                    "held": False if is_dpip_revoked else _hold_active(data),
+                    "dpip_status": data.get("dpip_status") or None,
+                    "dpip_revoked": is_dpip_revoked,
                 }
             )
 
@@ -3985,11 +3992,16 @@ async def get_node_edd_report(pprt: str) -> dict[str, Any]:
         except Exception:
             continue
 
-    freeze_active = _hold_active(node_data)
-    freeze_reason = node_data.get("freeze_reason") or ""
+    freeze_active = False if node_data.get("dpip_revoked") == "1" else _hold_active(node_data)
+    dpip_status = node_data.get("dpip_status") or ""
+    freeze_reason = node_data.get("freeze_reason") or node_data.get("hold_reason") or ""
     freeze_minutes = node_data.get("freeze_minutes") or "60"
     freeze_until = node_data.get("hold_until")
-    if freeze_active:
+    if dpip_status == "REVOKED_VERIFIED_CLEAN":
+        freeze_status = "REVOKED_VERIFIED_CLEAN"
+    elif dpip_status == "DISPUTED_UNDER_INTERBANK_REVIEW":
+        freeze_status = "DISPUTED_UNDER_INTERBANK_REVIEW"
+    elif freeze_active:
         freeze_status = (
             f"ACTIVE_DPIP_DEBIT_FREEZE ({freeze_minutes}m · {freeze_reason or 'mule_risk_hold'})"
         )
@@ -4156,6 +4168,222 @@ async def get_node_edd_report(pprt: str) -> dict[str, Any]:
             "recommended_compliance_action": recommended_action,
         },
     }
+
+
+class DpipActionRequest(BaseModel):
+    emp_id: str = Field(default="DPIP-OPS-01", description="Compliance or bank officer ID.")
+    emp_name: str = Field(default="Command Centre Officer", description="Officer display name.")
+    reason: str = Field(default="", description="Audit note or dispute reason.")
+
+
+class AbortScamRequest(BaseModel):
+    src_pprt: Optional[str] = None
+    dst_pprt: Optional[str] = None
+    payer: Optional[str] = None
+    payee: Optional[str] = None
+    amount: float = Field(default=0.0, ge=0.0)
+    risk_score: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    risk_tier: Optional[str] = None
+    active_call: bool = False
+    reasons: Optional[list[str]] = None
+
+
+async def _append_audit_record(
+    r: aioredis.Redis,
+    *,
+    pprt: str,
+    emp_id: str,
+    emp_name: str,
+    branch_ifsc: str,
+    evidence_note: str,
+    timestamp_utc: str,
+) -> BranchAuditEntry:
+    last_raw = await r.lindex(AUDIT_REVOCATIONS_KEY, -1)
+    if last_raw:
+        try:
+            prev_hash = str(json.loads(last_raw).get("entry_hash", "0" * 64))
+        except Exception:
+            prev_hash = "0" * 64
+    else:
+        prev_hash = "0" * 64
+
+    entry_body = {
+        "prev_hash": prev_hash,
+        "pprt": pprt,
+        "emp_id": emp_id.strip() or "DPIP-OPS-01",
+        "emp_name": emp_name.strip() or "Command Centre Officer",
+        "branch_ifsc": branch_ifsc.strip().upper(),
+        "evidence_note": evidence_note.strip(),
+        "timestamp_utc": timestamp_utc,
+    }
+    entry_hash = _compute_audit_entry_hash(entry_body)
+    audit_entry = BranchAuditEntry(entry_hash=entry_hash, **entry_body)
+    await r.rpush(AUDIT_REVOCATIONS_KEY, json.dumps(audit_entry.model_dump()))
+    return audit_entry
+
+
+@app.post("/v1/node/{pprt}/dpip-revoke")
+async def dpip_revoke_node_freeze(
+    pprt: str,
+    payload: Optional[DpipActionRequest] = Body(default=None),
+) -> dict[str, Any]:
+    """Verify node clean, clear any active DPIP freeze, reset taint/risk score to 0.05 (LOW), and log."""
+    r = _require_redis()
+    _, resolved_pprt = _resolve_target_pprt(pprt)
+    node_data = await r.hgetall(_node_key(resolved_pprt))
+    bank_id, branch_ifsc = _resolve_home_bank(
+        resolved_pprt,
+        bank_id=node_data.get("bank_id"),
+        branch_ifsc=node_data.get("branch_ifsc"),
+    )
+    masked_ifsc = _mask_ifsc(branch_ifsc)
+    timestamp_utc = datetime.now(timezone.utc).isoformat()
+    note = (
+        (payload.reason if payload and payload.reason.strip() else "")
+        or f"Verified clean via Command Centre; DPIP freeze revoked ({bank_id} {masked_ifsc})"
+    )
+
+    await r.delete(f"vajra:freeze:{resolved_pprt}")
+    await r.hset(
+        _node_key(resolved_pprt),
+        mapping={
+            "hold": "0",
+            "hold_until": "",
+            "hold_since": "",
+            "hold_reason": "",
+            "freeze_reason": "",
+            "lien_amount": "",
+            "lien_free": "",
+            "live_ring": "",
+            "dpip_freeze_notified": "0",
+            "dpip_revoked": "1",
+            "dpip_status": "REVOKED_VERIFIED_CLEAN",
+            "taint": "0.050000",
+            "taint_score": "0.050000",
+            "risk_score": "0.050000",
+            "risk_tier": "LOW",
+            "trust_shield": "0.900000",
+            "reason_codes": json.dumps(["DPIP_FREEZE_REVOKED_VERIFIED_CLEAN"]),
+            "last_seen": timestamp_utc,
+        },
+    )
+
+    audit_entry = await _append_audit_record(
+        r,
+        pprt=resolved_pprt,
+        emp_id=payload.emp_id if payload else "DPIP-OPS-01",
+        emp_name=payload.emp_name if payload else "Command Centre Officer",
+        branch_ifsc=branch_ifsc,
+        evidence_note=note,
+        timestamp_utc=timestamp_utc,
+    )
+
+    event_payload = {
+        "pprt": resolved_pprt,
+        "bank_id": bank_id,
+        "masked_branch_ifsc": masked_ifsc,
+        "risk_tier": "LOW",
+        "risk_score": 0.05,
+        "taint_score": 0.05,
+        "held": False,
+        "dpip_revoked": True,
+        "dpip_status": "REVOKED_VERIFIED_CLEAN",
+        "audit_entry": audit_entry.model_dump(),
+        "timestamp_utc": timestamp_utc,
+        "message": f"DPIP freeze revoked & verified clean for {bank_id} ({masked_ifsc})",
+    }
+    await broadcaster.publish("DPIP_FREEZE_REVOKED", event_payload, redis_client=r)
+    return {"status": "revoked", **event_payload}
+
+
+@app.post("/v1/node/{pprt}/dpip-dispute")
+async def dpip_dispute_node(
+    pprt: str,
+    payload: Optional[DpipActionRequest] = Body(default=None),
+) -> dict[str, Any]:
+    """Mark a node's DPIP alert under inter-bank dispute review, append signed audit entry, and notify."""
+    r = _require_redis()
+    _, resolved_pprt = _resolve_target_pprt(pprt)
+    node_data = await r.hgetall(_node_key(resolved_pprt))
+    bank_id, branch_ifsc = _resolve_home_bank(
+        resolved_pprt,
+        bank_id=node_data.get("bank_id"),
+        branch_ifsc=node_data.get("branch_ifsc"),
+    )
+    masked_ifsc = _mask_ifsc(branch_ifsc)
+    timestamp_utc = datetime.now(timezone.utc).isoformat()
+    dispute_status = "DISPUTED_UNDER_INTERBANK_REVIEW"
+    note = (
+        (payload.reason if payload and payload.reason.strip() else "")
+        or f"[{dispute_status}] Inter-bank DPIP review requested ({bank_id} {masked_ifsc})"
+    )
+
+    await r.hset(
+        _node_key(resolved_pprt),
+        mapping={
+            "dpip_status": dispute_status,
+            "dpip_dispute_at": timestamp_utc,
+        },
+    )
+
+    audit_entry = await _append_audit_record(
+        r,
+        pprt=resolved_pprt,
+        emp_id=payload.emp_id if payload else "DPIP-OPS-01",
+        emp_name=payload.emp_name if payload else "Command Centre Officer",
+        branch_ifsc=branch_ifsc,
+        evidence_note=note,
+        timestamp_utc=timestamp_utc,
+    )
+
+    event_payload = {
+        "pprt": resolved_pprt,
+        "bank_id": bank_id,
+        "masked_branch_ifsc": masked_ifsc,
+        "dpip_status": dispute_status,
+        "audit_entry": audit_entry.model_dump(),
+        "timestamp_utc": timestamp_utc,
+        "message": f"Inter-bank dispute raised ({bank_id} {masked_ifsc}): {dispute_status}",
+    }
+    await broadcaster.publish("DPIP_DISPUTE_RAISED", event_payload, redis_client=r)
+    return {"status": "disputed", **event_payload}
+
+
+@app.post("/v1/tx/abort-scam")
+async def abort_scam_rescue(payload: AbortScamRequest) -> dict[str, Any]:
+    """Record a 1930 victim rescue abort, accumulate saved INR amount in Redis, and broadcast SCAM_ABORTED."""
+    r = _require_redis()
+    raw_src = (payload.src_pprt or payload.payer or "arjun.nair@okicici").strip()
+    raw_dst = (payload.dst_pprt or payload.payee or "unknown.payee@upi").strip()
+    _, src = _resolve_target_pprt(raw_src)
+    _, dst = _resolve_target_pprt(raw_dst)
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    abort_id = f"RESCUE-1930-{uuid.uuid4().hex[:8].upper()}"
+    saved_total = float(await r.incrbyfloat("vajra:stats:saved_amount_inr", float(payload.amount)))
+    aborts_count = int(await r.incr("vajra:stats:scams_aborted_count"))
+
+    record = {
+        "abort_id": abort_id,
+        "src_pprt": src,
+        "dst_pprt": dst,
+        "amount": round(float(payload.amount), 2),
+        "risk_score": payload.risk_score,
+        "risk_tier": payload.risk_tier or "HIGH",
+        "active_call": bool(payload.active_call),
+        "reasons": list(payload.reasons or []),
+        "helpline": "1930",
+        "saved_amount_inr": round(saved_total, 2),
+        "scams_aborted_count": aborts_count,
+        "timestamp": now_iso,
+        "message": (
+            f"1930 Helpline Rescue: Aborted INR {payload.amount:,.0f} "
+            f"{'coercion-call ' if payload.active_call else ''}payment (total saved INR {saved_total:,.0f})."
+        ),
+    }
+    await r.rpush("vajra:1930:aborts", json.dumps(record))
+    await broadcaster.publish("SCAM_ABORTED", record, redis_client=r)
+    return {"status": "aborted", **record}
 
 
 @app.get("/v1/stream/events")

@@ -1,25 +1,72 @@
 "use client";
 
+import { useEffect, useState } from "react";
 import {
   ArrowLeft,
   CheckCircle2,
   Clock,
   Lock,
+  PhoneCall,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
   ShieldQuestion,
+  Volume2,
 } from "lucide-react";
 import { usePayment } from "@/hooks/usePayment";
 import { formatInr } from "@/lib/utils";
+
+const VOICE_WARNINGS: Record<"en" | "kn" | "hi", { lang: string; text: string }> = {
+  en: {
+    lang: "en-IN",
+    text: "Warning! High risk of UPI scam detected. Do not share your UPI PIN or continue this payment while on a phone call. Please cancel or dial 1930.",
+  },
+  kn: {
+    lang: "kn-IN",
+    text: "ಎಚ್ಚರಿಕೆ! ಈ ಯುಪಿಐ ಪಾವತಿಯಲ್ಲಿ ಹೆಚ್ಚಿನ ವಂಚನೆ ಅಪಾಯ ಕಂಡುಬಂದಿದೆ. ಫೋನ್ ಕರೆಯಲ್ಲಿ ಇರುವಾಗ ಹಣ ಕಳುಹಿಸಬೇಡಿ. ದಯವಿಟ್ಟು 1930 ಸಹಾಯವಾಣಿಗೆ ಕರೆ ಮಾಡಿ.",
+  },
+  hi: {
+    lang: "hi-IN",
+    text: "सावधान! इस यूपीआई भुगतान में धोखाधड़ी का उच्च जोखिम पाया गया है। फोन कॉल पर रहते हुए पिन दर्ज न करें या पैसे न भेजें। तुरंत 1930 हेल्पलाइन पर संपर्क करें।",
+  },
+};
 
 export function RecipientRiskScreen() {
   const {
     session,
     cancelPayment,
+    abortScamAndReset,
     proceedAfterCoolingOff,
     retryRiskCheck,
   } = usePayment();
+  const [voiceLang, setVoiceLang] = useState<"en" | "kn" | "hi">("en");
+  const [isSpeaking, setIsSpeaking] = useState(false);
+  const [aborting1930, setAborting1930] = useState(false);
+
+  useEffect(() => {
+    return () => {
+      if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        window.speechSynthesis.cancel();
+      }
+    };
+  }, []);
+
+  const handleReadWarningAloud = (lang: "en" | "kn" | "hi" = voiceLang) => {
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+    window.speechSynthesis.cancel();
+    if (isSpeaking && lang === voiceLang) {
+      setIsSpeaking(false);
+      return;
+    }
+    const spec = VOICE_WARNINGS[lang];
+    const utterance = new SpeechSynthesisUtterance(spec.text);
+    utterance.lang = spec.lang;
+    utterance.rate = 0.95;
+    utterance.onend = () => setIsSpeaking(false);
+    utterance.onerror = () => setIsSpeaking(false);
+    setIsSpeaking(true);
+    window.speechSynthesis.speak(utterance);
+  };
 
   const assessment = session.riskAssessment;
   const recipient = session.selectedRecipient;
@@ -231,35 +278,78 @@ export function RecipientRiskScreen() {
           )}
         </div>
 
-        {/* Cooling-off timer when required */}
+        {/* Cooling-off timer & vernacular voice rescue on HIGH risk */}
         {(isHigh || remaining > 0) && (
-          <div className="p-3 rounded-2xl bg-[#F5F7FB] border border-[#DADCE0] flex items-center justify-between">
-            <div className="flex items-center gap-2.5">
-              <Clock
-                className={`w-5 h-5 ${
-                  canContinue ? "text-[#188038]" : "text-[#DC2626]"
-                }`}
-              />
-              <div>
-                <div className="text-[13px] font-medium text-[#202124]">
-                  {canContinue ? "Cooling-off complete" : "Cooling-off pause"}
-                </div>
-                <div className="text-[11px] text-[#5F6368]">
-                  {canContinue
-                    ? "You may now continue or cancel."
-                    : "Wait for the timer before continuing."}
+          <div className="space-y-2.5">
+            <div className="p-3 rounded-2xl bg-[#F5F7FB] border border-[#DADCE0] flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <Clock
+                  className={`w-5 h-5 ${
+                    canContinue ? "text-[#188038]" : "text-[#DC2626]"
+                  }`}
+                />
+                <div>
+                  <div className="text-[13px] font-medium text-[#202124]">
+                    {canContinue ? "Cooling-off complete" : "Cooling-off pause"}
+                  </div>
+                  <div className="text-[11px] text-[#5F6368]">
+                    {canContinue
+                      ? "You may now continue or cancel."
+                      : "Wait for the timer before continuing."}
+                  </div>
                 </div>
               </div>
+              <span
+                className={`w-10 h-10 rounded-full flex items-center justify-center text-[13px] font-bold shrink-0 ${
+                  canContinue
+                    ? "bg-[#ECFDF3] text-[#188038]"
+                    : "bg-[#FEF2F2] text-[#DC2626]"
+                }`}
+              >
+                {remaining}s
+              </span>
             </div>
-            <span
-              className={`w-10 h-10 rounded-full flex items-center justify-center text-[13px] font-bold shrink-0 ${
-                canContinue
-                  ? "bg-[#ECFDF3] text-[#188038]"
-                  : "bg-[#FEF2F2] text-[#DC2626]"
-              }`}
-            >
-              {remaining}s
-            </span>
+
+            {isHigh && (
+              <div className="p-3 rounded-2xl bg-[#FEF2F2] border border-[#FECACA] space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-[#991B1B]">
+                    Vernacular Voice Alert
+                  </span>
+                  <div className="flex items-center gap-1">
+                    {(["en", "kn", "hi"] as const).map((code) => (
+                      <button
+                        key={code}
+                        type="button"
+                        onClick={() => {
+                          setVoiceLang(code);
+                          handleReadWarningAloud(code);
+                        }}
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase cursor-pointer border ${
+                          voiceLang === code
+                            ? "bg-[#DC2626] border-[#DC2626] text-white"
+                            : "bg-white border-[#FECACA] text-[#991B1B]"
+                        }`}
+                      >
+                        {code}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleReadWarningAloud(voiceLang)}
+                  className="w-full py-2 px-3 rounded-xl bg-white hover:bg-[#FFF5F5] border border-[#FECACA] text-[#B91C1C] text-[12px] font-medium flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <Volume2 className="w-4 h-4 shrink-0" />
+                  <span>
+                    {isSpeaking
+                      ? "Stop Voice Warning"
+                      : "Read Warning Aloud (EN / KN / HI)"}
+                  </span>
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -270,6 +360,29 @@ export function RecipientRiskScreen() {
           <Lock className="w-3.5 h-3.5 shrink-0" />
           <span>Your money has not been transferred yet.</span>
         </div>
+        {isHigh && (
+          <button
+            type="button"
+            disabled={aborting1930}
+            onClick={async () => {
+              if (aborting1930) return;
+              setAborting1930(true);
+              try {
+                await abortScamAndReset();
+              } finally {
+                setAborting1930(false);
+              }
+            }}
+            className="w-full py-3 rounded-full bg-[#DC2626] hover:bg-[#B91C1C] text-white text-[13px] font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-60"
+          >
+            <PhoneCall className="w-4 h-4" />
+            <span>
+              {aborting1930
+                ? "Alerting 1930 Helpline..."
+                : "Cancel & Alert 1930 Helpline"}
+            </span>
+          </button>
+        )}
         <button
           type="button"
           onClick={proceedAfterCoolingOff}

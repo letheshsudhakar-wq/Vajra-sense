@@ -1,7 +1,10 @@
 import type {
+  AbortScamRequest,
+  AbortScamResponse,
   ApiErrorDetail,
   ApiMode,
   CascadeStatusResponse,
+  DpipActionResponse,
   DpipNotifyBankRequest,
   DpipNotifyBankResponse,
   EddReportResponse,
@@ -239,6 +242,86 @@ export async function fetchNodeEddReport(
     };
   }
   throw new Error("No EDD report data available for selected node.");
+}
+
+/**
+ * Verifies a node clean and revokes any active DPIP freeze via POST /v1/node/{pprt}/dpip-revoke.
+ */
+export async function revokeDpipFreeze(
+  pprt: string,
+  mode: ApiMode = getApiMode(),
+  reason?: string,
+  options?: { timeoutMs?: number; signal?: AbortSignal }
+): Promise<DpipActionResponse> {
+  if (mode === "live") {
+    return postJson<{ reason?: string }, DpipActionResponse>(
+      `/v1/node/${encodeURIComponent(pprt)}/dpip-revoke`,
+      reason ? { reason } : {},
+      options
+    );
+  }
+  return {
+    status: "revoked",
+    pprt,
+    risk_tier: "LOW",
+    risk_score: 0.05,
+    taint_score: 0.05,
+    held: false,
+    dpip_revoked: true,
+    dpip_status: "REVOKED_VERIFIED_CLEAN",
+    timestamp_utc: new Date().toISOString(),
+    message: "DPIP freeze revoked & verified clean (Simulation)",
+  };
+}
+
+/**
+ * Raises an inter-bank dispute review on a node via POST /v1/node/{pprt}/dpip-dispute.
+ */
+export async function disputeDpipAlert(
+  pprt: string,
+  mode: ApiMode = getApiMode(),
+  reason?: string,
+  options?: { timeoutMs?: number; signal?: AbortSignal }
+): Promise<DpipActionResponse> {
+  if (mode === "live") {
+    return postJson<{ reason?: string }, DpipActionResponse>(
+      `/v1/node/${encodeURIComponent(pprt)}/dpip-dispute`,
+      reason ? { reason } : {},
+      options
+    );
+  }
+  return {
+    status: "disputed",
+    pprt,
+    dpip_status: "DISPUTED_UNDER_INTERBANK_REVIEW",
+    timestamp_utc: new Date().toISOString(),
+    message: "Inter-bank dispute raised: DISPUTED_UNDER_INTERBANK_REVIEW (Simulation)",
+  };
+}
+
+/**
+ * Triggers 1930 victim rescue scam abort via POST /v1/tx/abort-scam.
+ */
+export async function abortScamPayment(
+  req: AbortScamRequest,
+  mode: ApiMode = getApiMode(),
+  options?: { timeoutMs?: number; signal?: AbortSignal }
+): Promise<AbortScamResponse> {
+  if (mode === "live") {
+    return postJson<AbortScamRequest, AbortScamResponse>("/v1/tx/abort-scam", req, options);
+  }
+  return {
+    status: "aborted",
+    abort_id: `RESCUE-1930-MOCK-${Date.now().toString().slice(-6)}`,
+    src_pprt: req.src_pprt || "mock_src",
+    dst_pprt: req.dst_pprt || "mock_dst",
+    amount: req.amount,
+    saved_amount_inr: req.amount,
+    scams_aborted_count: 1,
+    helpline: "1930",
+    timestamp: new Date().toISOString(),
+    message: `1930 Helpline Rescue: Aborted INR ${req.amount} payment (Simulation)`,
+  };
 }
 
 /**
@@ -525,6 +608,86 @@ export async function fetchNodeEddReport(
     };
   }
   throw new Error("No EDD report data available for selected node.");
+}
+
+/**
+ * Verifies a node clean and revokes any active DPIP freeze via POST /v1/node/{pprt}/dpip-revoke.
+ */
+export async function revokeDpipFreeze(
+  pprt: string,
+  mode: ApiMode = getApiMode(),
+  reason?: string,
+  options?: { timeoutMs?: number; signal?: AbortSignal }
+): Promise<DpipActionResponse> {
+  if (mode === "live") {
+    return postJson<{ reason?: string }, DpipActionResponse>(
+      `/v1/node/${encodeURIComponent(pprt)}/dpip-revoke`,
+      reason ? { reason } : {},
+      options
+    );
+  }
+  return {
+    status: "revoked",
+    pprt,
+    risk_tier: "LOW",
+    risk_score: 0.05,
+    taint_score: 0.05,
+    held: false,
+    dpip_revoked: true,
+    dpip_status: "REVOKED_VERIFIED_CLEAN",
+    timestamp_utc: new Date().toISOString(),
+    message: "DPIP freeze revoked & verified clean (Simulation)",
+  };
+}
+
+/**
+ * Raises an inter-bank dispute review on a node via POST /v1/node/{pprt}/dpip-dispute.
+ */
+export async function disputeDpipAlert(
+  pprt: string,
+  mode: ApiMode = getApiMode(),
+  reason?: string,
+  options?: { timeoutMs?: number; signal?: AbortSignal }
+): Promise<DpipActionResponse> {
+  if (mode === "live") {
+    return postJson<{ reason?: string }, DpipActionResponse>(
+      `/v1/node/${encodeURIComponent(pprt)}/dpip-dispute`,
+      reason ? { reason } : {},
+      options
+    );
+  }
+  return {
+    status: "disputed",
+    pprt,
+    dpip_status: "DISPUTED_UNDER_INTERBANK_REVIEW",
+    timestamp_utc: new Date().toISOString(),
+    message: "Inter-bank dispute raised: DISPUTED_UNDER_INTERBANK_REVIEW (Simulation)",
+  };
+}
+
+/**
+ * Triggers 1930 victim rescue scam abort via POST /v1/tx/abort-scam.
+ */
+export async function abortScamPayment(
+  req: AbortScamRequest,
+  mode: ApiMode = getApiMode(),
+  options?: { timeoutMs?: number; signal?: AbortSignal }
+): Promise<AbortScamResponse> {
+  if (mode === "live") {
+    return postJson<AbortScamRequest, AbortScamResponse>("/v1/tx/abort-scam", req, options);
+  }
+  return {
+    status: "aborted",
+    abort_id: `RESCUE-1930-MOCK-${Date.now().toString().slice(-6)}`,
+    src_pprt: req.src_pprt || "mock_src",
+    dst_pprt: req.dst_pprt || "mock_dst",
+    amount: req.amount,
+    saved_amount_inr: req.amount,
+    scams_aborted_count: 1,
+    helpline: "1930",
+    timestamp: new Date().toISOString(),
+    message: `1930 Helpline Rescue: Aborted INR ${req.amount} payment (Simulation)`,
+  };
 }
 
 /**
@@ -1065,5 +1228,85 @@ export async function fetchNodeEddReport(
     };
   }
   throw new Error("No EDD report data available for selected node.");
+}
+
+/**
+ * Verifies a node clean and revokes any active DPIP freeze via POST /v1/node/{pprt}/dpip-revoke.
+ */
+export async function revokeDpipFreeze(
+  pprt: string,
+  mode: ApiMode = getApiMode(),
+  reason?: string,
+  options?: { timeoutMs?: number; signal?: AbortSignal }
+): Promise<DpipActionResponse> {
+  if (mode === "live") {
+    return postJson<{ reason?: string }, DpipActionResponse>(
+      `/v1/node/${encodeURIComponent(pprt)}/dpip-revoke`,
+      reason ? { reason } : {},
+      options
+    );
+  }
+  return {
+    status: "revoked",
+    pprt,
+    risk_tier: "LOW",
+    risk_score: 0.05,
+    taint_score: 0.05,
+    held: false,
+    dpip_revoked: true,
+    dpip_status: "REVOKED_VERIFIED_CLEAN",
+    timestamp_utc: new Date().toISOString(),
+    message: "DPIP freeze revoked & verified clean (Simulation)",
+  };
+}
+
+/**
+ * Raises an inter-bank dispute review on a node via POST /v1/node/{pprt}/dpip-dispute.
+ */
+export async function disputeDpipAlert(
+  pprt: string,
+  mode: ApiMode = getApiMode(),
+  reason?: string,
+  options?: { timeoutMs?: number; signal?: AbortSignal }
+): Promise<DpipActionResponse> {
+  if (mode === "live") {
+    return postJson<{ reason?: string }, DpipActionResponse>(
+      `/v1/node/${encodeURIComponent(pprt)}/dpip-dispute`,
+      reason ? { reason } : {},
+      options
+    );
+  }
+  return {
+    status: "disputed",
+    pprt,
+    dpip_status: "DISPUTED_UNDER_INTERBANK_REVIEW",
+    timestamp_utc: new Date().toISOString(),
+    message: "Inter-bank dispute raised: DISPUTED_UNDER_INTERBANK_REVIEW (Simulation)",
+  };
+}
+
+/**
+ * Triggers 1930 victim rescue scam abort via POST /v1/tx/abort-scam.
+ */
+export async function abortScamPayment(
+  req: AbortScamRequest,
+  mode: ApiMode = getApiMode(),
+  options?: { timeoutMs?: number; signal?: AbortSignal }
+): Promise<AbortScamResponse> {
+  if (mode === "live") {
+    return postJson<AbortScamRequest, AbortScamResponse>("/v1/tx/abort-scam", req, options);
+  }
+  return {
+    status: "aborted",
+    abort_id: `RESCUE-1930-MOCK-${Date.now().toString().slice(-6)}`,
+    src_pprt: req.src_pprt || "mock_src",
+    dst_pprt: req.dst_pprt || "mock_dst",
+    amount: req.amount,
+    saved_amount_inr: req.amount,
+    scams_aborted_count: 1,
+    helpline: "1930",
+    timestamp: new Date().toISOString(),
+    message: `1930 Helpline Rescue: Aborted INR ${req.amount} payment (Simulation)`,
+  };
 }
 

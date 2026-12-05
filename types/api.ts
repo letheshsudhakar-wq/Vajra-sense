@@ -122,6 +122,8 @@ export interface GraphSnapshotNode {
   layer?: number;
   is_hub?: boolean;
   hidden_neighbours?: number;
+  dpip_status?: string | null;
+  dpip_revoked?: boolean;
 }
 
 export interface DpipNotifyBankRequest {
@@ -272,6 +274,46 @@ export interface EddReportResponse {
     privacy_guarantee: string;
     recommended_compliance_action: string;
   };
+}
+
+export interface DpipActionResponse {
+  status: string;
+  pprt: string;
+  bank_id?: string;
+  masked_branch_ifsc?: string;
+  risk_tier?: RiskTier;
+  risk_score?: number;
+  taint_score?: number;
+  held?: boolean;
+  dpip_revoked?: boolean;
+  dpip_status?: string;
+  timestamp_utc?: string;
+  message?: string;
+}
+
+export interface AbortScamRequest {
+  src_pprt?: string;
+  dst_pprt?: string;
+  payer?: string;
+  payee?: string;
+  amount: number;
+  risk_score?: number;
+  risk_tier?: RiskTier;
+  active_call?: boolean;
+  reasons?: string[];
+}
+
+export interface AbortScamResponse {
+  status: string;
+  abort_id: string;
+  src_pprt: string;
+  dst_pprt: string;
+  amount: number;
+  saved_amount_inr: number;
+  scams_aborted_count: number;
+  helpline: string;
+  timestamp: string;
+  message?: string;
 }
 
 export interface ApiErrorDetail {

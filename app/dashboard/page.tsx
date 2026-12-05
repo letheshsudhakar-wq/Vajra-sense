@@ -172,6 +172,8 @@ export default function DashboardPage() {
           held: Boolean(n.held),
           isHub: n.is_hub,
           hiddenNeighbours: n.hidden_neighbours,
+          dpipStatus: n.dpip_status ?? null,
+          dpipRevoked: Boolean(n.dpip_revoked),
         };
       });
 
@@ -286,6 +288,29 @@ export default function DashboardPage() {
           const existing = merged.get(incoming.id);
           if (!existing) {
             merged.set(incoming.id, incoming);
+          } else if (incoming.dpipRevoked) {
+            merged.set(incoming.id, {
+              ...existing,
+              ...incoming,
+              label:
+                incoming.label && !incoming.label.startsWith("pprt_")
+                  ? incoming.label
+                  : existing.label || incoming.label,
+              layer: typeof incoming.layer === "number" ? incoming.layer : existing.layer,
+              riskTier: "LOW",
+              riskScore: incoming.riskScore ?? 0.05,
+              taintScore: incoming.taintScore ?? 0.05,
+              held: false,
+              knownMule: false,
+              liveRing: null,
+              dpipRevoked: true,
+              dpipStatus: incoming.dpipStatus ?? "REVOKED_VERIFIED_CLEAN",
+              val: 7,
+              reasonCodes:
+                incoming.reasonCodes.length > 0
+                  ? incoming.reasonCodes
+                  : ["DPIP_FREEZE_REVOKED_VERIFIED_CLEAN"],
+            });
           } else {
             const mergedTier = maxRiskTier(existing.riskTier, incoming.riskTier);
             merged.set(incoming.id, {
@@ -301,6 +326,7 @@ export default function DashboardPage() {
               taintScore: Math.max(existing.taintScore ?? 0, incoming.taintScore ?? 0),
               totalInflow: Math.max(existing.totalInflow ?? 0, incoming.totalInflow ?? 0),
               totalOutflow: Math.max(existing.totalOutflow ?? 0, incoming.totalOutflow ?? 0),
+              dpipStatus: incoming.dpipStatus ?? existing.dpipStatus ?? null,
               val: mergedTier === "HIGH" ? 11 : mergedTier === "MEDIUM" ? 9 : 7,
               reasonCodes:
                 incoming.reasonCodes.length > 0 ? incoming.reasonCodes : existing.reasonCodes,
@@ -400,6 +426,94 @@ export default function DashboardPage() {
         setCascadeEnabled(d.cascade_enabled);
       }
       void hydrateLiveGraph({ force: true });
+      return;
+    }
+
+    if (event.type === "DPIP_FREEZE_REVOKED") {
+      const targetPprt = typeof d.pprt === "string" ? d.pprt : "";
+      if (targetPprt) {
+        setGraphNodes((prev) =>
+          prev.map((n) =>
+            n.id === targetPprt
+              ? {
+                  ...n,
+                  riskTier: "LOW",
+                  riskScore: 0.05,
+                  taintScore: 0.05,
+                  held: false,
+                  knownMule: false,
+                  liveRing: null,
+                  dpipRevoked: true,
+                  dpipStatus:
+                    typeof d.dpip_status === "string"
+                      ? d.dpip_status
+                      : "REVOKED_VERIFIED_CLEAN",
+                  reasonCodes: ["DPIP_FREEZE_REVOKED_VERIFIED_CLEAN"],
+                  val: 7,
+                }
+              : n
+          )
+        );
+      }
+      return;
+    }
+
+    if (event.type === "DPIP_DISPUTE_RAISED") {
+      const targetPprt = typeof d.pprt === "string" ? d.pprt : "";
+      if (targetPprt) {
+        setGraphNodes((prev) =>
+          prev.map((n) =>
+            n.id === targetPprt
+              ? {
+                  ...n,
+                  dpipStatus:
+                    typeof d.dpip_status === "string"
+                      ? d.dpip_status
+                      : "DISPUTED_UNDER_INTERBANK_REVIEW",
+                }
+              : n
+          )
+        );
+      }
+      return;
+    }
+
+    if (event.type === "SCAM_ABORTED") {
+      const abortId =
+        typeof d.abort_id === "string" ? d.abort_id : `RESCUE-${Date.now()}`;
+      const src = typeof d.src_pprt === "string" ? d.src_pprt : "payer";
+      const dst = typeof d.dst_pprt === "string" ? d.dst_pprt : "payee";
+      const amount = typeof d.amount === "number" ? d.amount : 0;
+      const tier =
+        d.risk_tier === "LOW" || d.risk_tier === "MEDIUM" || d.risk_tier === "HIGH"
+          ? d.risk_tier
+          : "HIGH";
+      const timeSource = typeof d.timestamp === "string" ? d.timestamp : event.timestamp;
+      setMetrics((prev) => ({
+        ...prev,
+        cancelledPayments: prev.cancelledPayments + 1,
+      }));
+      setTxRows((prev) => {
+        const rowId = `abort-${abortId}`;
+        if (prev.some((r) => r.id === rowId || r.txId === abortId)) return prev;
+        return [
+          {
+            id: rowId,
+            txId: abortId,
+            srcPprt: shortPprt(src),
+            dstPprt: shortPprt(dst),
+            amount,
+            tier,
+            latencyMs: 0,
+            status: "CANCELLED",
+            timeLabel: timeSource
+              ? new Date(timeSource).toTimeString().slice(0, 8)
+              : new Date().toTimeString().slice(0, 8),
+            isMock: false,
+          },
+          ...prev,
+        ];
+      });
       return;
     }
 
@@ -1082,6 +1196,11 @@ export default function DashboardPage() {
             summary={muleSummary}
             allNodes={graphNodes}
             liveRing={liveRing}
+            onNodeStateUpdate={(nodeId, patch) => {
+              setGraphNodes((prev) =>
+                prev.map((n) => (n.id === nodeId ? { ...n, ...patch } : n))
+              );
+            }}
           />
         )}
 

@@ -8,6 +8,8 @@ import {
   Maximize2,
   RotateCcw,
   ShieldAlert,
+  ShieldCheck,
+  Scale,
   CheckCircle2,
   Lock,
   FileText,
@@ -15,7 +17,13 @@ import {
   Printer,
   X,
 } from "lucide-react";
-import { fetchNodeEddReport, getApiMode, notifyHomeBank } from "@/lib/api";
+import {
+  disputeDpipAlert,
+  fetchNodeEddReport,
+  getApiMode,
+  notifyHomeBank,
+  revokeDpipFreeze,
+} from "@/lib/api";
 import { formatInr } from "@/lib/utils";
 import { computeFlowColumns, resolveCascadeLayer, type MuleViewSummary } from "@/lib/mule-view";
 import { PprtDirectorySearch } from "./PprtDirectorySearch";
@@ -68,6 +76,8 @@ export interface GraphNode {
   layer?: number;
   isHub?: boolean;
   hiddenNeighbours?: number;
+  dpipStatus?: string | null;
+  dpipRevoked?: boolean;
 }
 
 export interface GraphLink {
@@ -483,6 +493,7 @@ export function MuleNetwork({
   summary = null,
   allNodes,
   liveRing = null,
+  onNodeStateUpdate,
 }: {
   nodes: GraphNode[];
   links: GraphLink[];
@@ -494,6 +505,7 @@ export function MuleNetwork({
   /** Every node, for search when the mule view hides some. */
   allNodes?: GraphNode[];
   liveRing?: LiveRing | null;
+  onNodeStateUpdate?: (nodeId: string, patch: Partial<GraphNode>) => void;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const fgRef = useRef<ForceGraphRef>(null);
@@ -503,6 +515,7 @@ export function MuleNetwork({
   );
   const [notifyingBank, setNotifyingBank] = useState(false);
   const [notifyStatusByNode, setNotifyStatusByNode] = useState<Record<string, string>>({});
+  const [dpipActionBusy, setDpipActionBusy] = useState(false);
   const [loadingEddReport, setLoadingEddReport] = useState(false);
   const [eddReport, setEddReport] = useState<EddReportResponse | null>(null);
   const [eddFromFallback, setEddFromFallback] = useState(false);
@@ -1031,6 +1044,20 @@ export function MuleNetwork({
                 </span>
               </div>
             )}
+            {selectedNode.dpipStatus && (
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-400 shrink-0">DPIP Registry:</span>
+                <span
+                  className={`font-mono text-right break-all ${
+                    selectedNode.dpipStatus === "REVOKED_VERIFIED_CLEAN"
+                      ? "text-[#00D4AA]"
+                      : "text-[#FACC15]"
+                  }`}
+                >
+                  {selectedNode.dpipStatus}
+                </span>
+              </div>
+            )}
           </div>
 
           {selectedNode.reasonCodes.length > 0 && (
@@ -1159,6 +1186,83 @@ export function MuleNetwork({
             {eddError && (
               <div className="mt-2 px-2.5 py-1.5 rounded-lg bg-[#FF4757]/10 border border-[#FF4757]/30 text-[11px] text-[#FF4757]">
                 {eddError}
+              </div>
+            )}
+
+            {(selectedNode.riskTier === "HIGH" ||
+              selectedNode.held ||
+              Boolean(selectedNode.dpipStatus)) && (
+              <div className="mt-2 grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  disabled={dpipActionBusy}
+                  onClick={async () => {
+                    if (!selectedNode || dpipActionBusy) return;
+                    setDpipActionBusy(true);
+                    try {
+                      const res = await revokeDpipFreeze(selectedNode.id, getApiMode());
+                      onNodeStateUpdate?.(selectedNode.id, {
+                        riskTier: "LOW",
+                        riskScore: 0.05,
+                        taintScore: 0.05,
+                        held: false,
+                        knownMule: false,
+                        liveRing: null,
+                        dpipRevoked: true,
+                        dpipStatus: res.dpip_status ?? "REVOKED_VERIFIED_CLEAN",
+                        reasonCodes: ["DPIP_FREEZE_REVOKED_VERIFIED_CLEAN"],
+                        val: 7,
+                      });
+                      setNotifyStatusByNode((prev) => ({
+                        ...prev,
+                        [selectedNode.id]: res.message || "Verified clean & DPIP freeze revoked",
+                      }));
+                    } catch (err) {
+                      setNotifyStatusByNode((prev) => ({
+                        ...prev,
+                        [selectedNode.id]:
+                          err instanceof Error ? err.message : "Failed to revoke DPIP freeze.",
+                      }));
+                    } finally {
+                      setDpipActionBusy(false);
+                    }
+                  }}
+                  className="py-2 px-2.5 rounded-lg bg-[#00D4AA]/15 hover:bg-[#00D4AA]/25 border border-[#00D4AA]/40 text-[#00D4AA] text-[11px] font-medium inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                  <span>Verify Clean &amp; Revoke Freeze</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={dpipActionBusy}
+                  onClick={async () => {
+                    if (!selectedNode || dpipActionBusy) return;
+                    setDpipActionBusy(true);
+                    try {
+                      const res = await disputeDpipAlert(selectedNode.id, getApiMode());
+                      onNodeStateUpdate?.(selectedNode.id, {
+                        dpipStatus: res.dpip_status ?? "DISPUTED_UNDER_INTERBANK_REVIEW",
+                      });
+                      setNotifyStatusByNode((prev) => ({
+                        ...prev,
+                        [selectedNode.id]:
+                          res.message || "DISPUTED_UNDER_INTERBANK_REVIEW logged",
+                      }));
+                    } catch (err) {
+                      setNotifyStatusByNode((prev) => ({
+                        ...prev,
+                        [selectedNode.id]:
+                          err instanceof Error ? err.message : "Failed to raise inter-bank dispute.",
+                      }));
+                    } finally {
+                      setDpipActionBusy(false);
+                    }
+                  }}
+                  className="py-2 px-2.5 rounded-lg bg-[#F59E0B]/15 hover:bg-[#F59E0B]/25 border border-[#F59E0B]/40 text-[#FCD34D] text-[11px] font-medium inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
+                >
+                  <Scale className="w-3.5 h-3.5 shrink-0" />
+                  <span>Raise Inter-Bank Dispute</span>
+                </button>
               </div>
             )}
           </div>

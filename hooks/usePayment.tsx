@@ -1,7 +1,7 @@
 "use client";
 
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
-import { getApiMode, ingestSettledTransaction } from "@/lib/api";
+import { abortScamPayment, getApiMode, ingestSettledTransaction } from "@/lib/api";
 import {
   DEMO_BANKS,
   DEMO_USER,
@@ -33,6 +33,7 @@ interface PaymentContextValue {
   initiatePrePinRiskCheck: () => Promise<void>;
   retryRiskCheck: () => Promise<void>;
   cancelPayment: () => void;
+  abortScamAndReset: () => Promise<void>;
   proceedAfterCoolingOff: () => void;
   submitPin: (pin: string) => Promise<void>;
   openTransactionDetail: (tx: DemoTransaction) => void;
@@ -408,6 +409,52 @@ export function PaymentProvider({ children }: { children: React.ReactNode }) {
     });
   }, []);
 
+  const abortScamAndReset = useCallback(async () => {
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+    try {
+      const dstPprt =
+        session.cryptoTrace?.derivedPprt ||
+        session.riskAssessment?.dstPprt ||
+        (session.selectedRecipient
+          ? (await derivePprt(session.selectedRecipient.vpa, apiMode)).pprt
+          : undefined);
+      const { pprt: srcPprt } = await derivePprt(DEMO_USER.vpa, apiMode);
+      await abortScamPayment(
+        {
+          src_pprt: srcPprt,
+          dst_pprt: dstPprt,
+          payee: session.selectedRecipient?.vpa,
+          amount: session.amount,
+          risk_score: session.riskAssessment?.riskScore,
+          risk_tier: session.riskAssessment?.riskTier ?? "HIGH",
+          active_call: session.activeCall,
+          reasons: session.riskAssessment?.reasonCodes ?? [],
+        },
+        apiMode
+      );
+      broadcastMockAuditEvent({
+        eventType: "RISK_SCORE",
+        pprtSnippet: dstPprt ? `pprt_${dstPprt.slice(0, 12)}...` : "1930_rescue",
+        detail: `1930 Helpline rescue aborted ₹${session.amount} suspicious payment`,
+        tier: "HIGH",
+      });
+    } catch {
+      // Never block victim rescue reset if network fails
+    } finally {
+      cancelPayment();
+    }
+  }, [
+    apiMode,
+    cancelPayment,
+    session.activeCall,
+    session.amount,
+    session.cryptoTrace?.derivedPprt,
+    session.riskAssessment,
+    session.selectedRecipient,
+  ]);
+
   const proceedAfterCoolingOff = useCallback(() => {
     setSession((prev) => {
       if (
@@ -618,6 +665,7 @@ export function PaymentProvider({ children }: { children: React.ReactNode }) {
         initiatePrePinRiskCheck,
         retryRiskCheck,
         cancelPayment,
+        abortScamAndReset,
         proceedAfterCoolingOff,
         submitPin,
         openTransactionDetail,
