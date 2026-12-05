@@ -655,12 +655,21 @@ export function MuleNetwork({
   }, []);
 
   useEffect(() => {
-    const fg = fgRef.current;
-    if (!fg || typeof fg.d3Force !== "function") return;
-    // Lock zero-fluctuation fixed coordinates: remove charge/link/center forces completely
-    fg.d3Force("charge", null);
-    fg.d3Force("link", null);
-    fg.d3Force("center", null);
+    const lockForces = () => {
+      const fg = fgRef.current;
+      if (!fg || typeof fg.d3Force !== "function") return false;
+      // Lock zero-fluctuation fixed coordinates: remove charge/link/center forces completely
+      fg.d3Force("charge", null);
+      fg.d3Force("link", null);
+      fg.d3Force("center", null);
+      return true;
+    };
+    if (!lockForces()) {
+      const timer = setTimeout(() => {
+        lockForces();
+      }, 120);
+      return () => clearTimeout(timer);
+    }
   }, [graphData]);
 
   useEffect(() => {
@@ -849,8 +858,11 @@ export function MuleNetwork({
               backgroundColor="transparent"
               minZoom={MIN_ZOOM}
               maxZoom={3}
+              warmupTicks={0}
               cooldownTicks={0}
               cooldownTime={0}
+              d3AlphaDecay={1}
+              d3VelocityDecay={1}
               enableNodeDrag={false}
               nodeRelSize={NODE_RADIUS}
               nodeVal={1}
