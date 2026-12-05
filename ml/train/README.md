@@ -25,7 +25,7 @@ Outputs go to `/kaggle/working/mule_model/`:
 | `metrics.json` | The same numbers, for code and slides |
 | `model_mule.joblib` | Bundle for the backend: LightGBM model, feature list, categories, calibrator, cut-offs |
 | `scores_eval.parquet` | Score, tier and top 3 reasons for every account in each evaluation quarter |
-| `submission_mule_accounts.csv` | `account_id,score` for the leaderboard scope |
+| `submission_mule_accounts*.csv` | `account_id,score` for the leaderboard scope; see "Which submission to upload" |
 | `feature_importance.csv` | Gain and splits per feature |
 | `cache/` | Feature tables per window. Reruns reuse them; pass `--rebuild` after changing features |
 
@@ -36,18 +36,30 @@ transaction in that quarter. This mirrors the leaderboard scope.
 
 | Role | Default | Why |
 |---|---|---|
-| Train | Oct–Dec 2024, Jan–Mar 2025 | Labels have had time to arrive |
-| Validate | Apr–Jun 2025 | Later than training, so it is out of time like the leaderboard |
+| Train | Oct–Dec 2024, Jan–Mar 2025, Apr–Jun 2025 | Labels have had time to arrive |
+| Validate | Jul–Sep 2025 | The latest labelled quarter, closest to the leaderboard |
 | Score | Oct–Dec 2025 (public), Jan–Mar 2026 (private) | The submission takes each account's max over the two |
 
 **Label.** An account is positive if it is flagged during the quarter or within `--label-lag-days`
-(default 90) after it. Set the lag from `04_labels_time.md` ("activity around the flag"). Jul–Sep
-2025 isn't used for validation by default, because its flags are cut off at 2025-09-30.
+(default 30) after it. The lite explore report shows activity peaking in the week before the flag and
+halving two weeks after it, so flags follow the burst closely. 90 days would count accounts whose
+burst falls in the next quarter.
 
-**Accounts flagged before a quarter** are known mules at that point. They're left out of training,
-because they're rarely flagged twice and the model would learn the wrong thing. `--prior-flag-policy top`
-ranks them first when scoring. Check `share_active_after_flag` in the explore report to confirm
-that's sensible.
+**Accounts flagged before a quarter** are known mules at that point. In the lite data 99.6% keep
+transacting after their flag, and no account is flagged twice. They're left out of training.
+`--prior-flag-policy top` (default) makes them HIGH in `scores_eval.parquet`, which is what the app
+should do.
+
+**Which submission to upload.** It isn't stated whether the leaderboard counts known mules as
+positives, so the run writes three files:
+
+| File | Known mules are ranked | Right if the leaderboard label is |
+|---|---|---|
+| `submission_mule_accounts_prior_top.csv` | first | "is a mule" |
+| `submission_mule_accounts_prior_bottom.csv` | last | "newly flagged in the quarter" |
+| `submission_mule_accounts_prior_model.csv` | by model score | (fallback) |
+
+Upload `top` and `bottom`, and keep whichever scores higher on the public board.
 
 **Feature groups** (column prefix → group; used for the ablation table):
 

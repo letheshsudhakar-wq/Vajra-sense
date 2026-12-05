@@ -22,8 +22,10 @@ Labels (read before trusting any number):
   * Accounts flagged before a window starts are known mules at that point: they are left out of
     training rows (they would teach the model that known mules are not re-flagged) and handled by
     --prior-flag-policy when scoring.
-  * The last training quarter (Jul-Sep 2025) has labels cut off at 2025-09-30, so by default it is
-    not used for validation. See the report's base rate per window.
+  * Flags land within about two weeks of the activity burst (04_labels_time, section E), so the
+    default lag is 30 days and the most recent quarter (Jul-Sep 2025) is the validation window.
+  * Every account is flagged at most once. Whether the leaderboard counts accounts flagged before
+    Oct 2025 as positive is not stated, so the run writes one submission file per policy.
 """
 
 from __future__ import annotations
@@ -226,12 +228,12 @@ def top_reasons(model, x: pd.DataFrame, k: int = 3) -> list[list[str]]:
 def main() -> None:
     p = base_parser(__doc__)
     p.set_defaults(out=os.environ.get("VAJRA_MODEL_OUT", "/kaggle/working/mule_model"))
-    p.add_argument("--train-windows", default="2024-10-01:2024-12-31,2025-01-01:2025-03-31",
+    p.add_argument("--train-windows", default="2024-10-01:2024-12-31,2025-01-01:2025-03-31,2025-04-01:2025-06-30",
                    help="Comma-separated start:end (inclusive) training windows")
-    p.add_argument("--valid-window", default="2025-04-01:2025-06-30")
+    p.add_argument("--valid-window", default="2025-07-01:2025-09-30")
     p.add_argument("--eval-windows", default="2025-10-01:2025-12-31,2026-01-01:2026-03-31",
                    help="Windows to score for the submission (public, private)")
-    p.add_argument("--label-lag-days", type=int, default=90,
+    p.add_argument("--label-lag-days", type=int, default=30,
                    help="Flags dated up to this many days after a window still count for it")
     p.add_argument("--history-days", type=int, default=180)
     p.add_argument("--rounds", type=int, default=3000)
@@ -366,18 +368,31 @@ def main() -> None:
         scores.to_parquet(out / "scores_eval.parquet", index=False)
 
     # Submission: one score per account; max over the evaluation windows. Ranking only matters for AP.
+    # Accounts flagged before a window are never flagged again in the training data, so it is not
+    # known whether the leaderboard counts them as positives. One file per policy; submit two and
+    # keep whichever scores higher on the public board:
+    #   prior_top    - known mules first      (right if the board labels "is a mule")
+    #   prior_model  - model score only
+    #   prior_bottom - known mules last       (right if the board labels "newly flagged in the window")
     if len(scores):
-        rank_score = scores["raw_score"] + np.where(
-            (args.prior_flag_policy == "top") & (scores["prior_flagged"] == 1), 1.0, 0.0)
-        sub = (scores.assign(s=rank_score).groupby("account_id", as_index=False)["s"].max()
-               .rename(columns={"s": "score"}))
+        scope = None
         if ctx.table("sub_mule") is not None:
             ctx.need("sub_mule")
             scope = ctx.con.execute("SELECT DISTINCT account_id FROM v_sub_mule").df()
-            missing = (~scope.account_id.isin(sub.account_id)).sum()
-            sub = scope.merge(sub, on="account_id", how="left").fillna({"score": 0.0})
-            log(f"submission scope {len(scope):,} accounts; {missing:,} had no features (score 0)")
-        sub.to_csv(out / "submission_mule_accounts.csv", index=False)
+        prior = (scores["prior_flagged"] == 1).to_numpy()
+        for name, shift in (("top", 1.0), ("model", 0.0), ("bottom", -1.0)):
+            ranked = scores.assign(s=scores["raw_score"] + np.where(prior, shift, 0.0))
+            sub = ranked.groupby("account_id", as_index=False)["s"].max().rename(columns={"s": "score"})
+            if scope is not None:
+                sub = scope.merge(sub, on="account_id", how="left").fillna({"score": 0.0})
+            sub["score"] = ((sub["score"] + 1.0) / 3.0).round(8)  # shifted range [-1, 2] -> [0, 1], same order
+            sub.to_csv(out / f"submission_mule_accounts_prior_{name}.csv", index=False)
+            if name == args.prior_flag_policy:
+                sub.to_csv(out / "submission_mule_accounts.csv", index=False)
+        if scope is not None:
+            missing = (~scope.account_id.isin(scores.account_id)).sum()
+            log(f"submission scope {len(scope):,} accounts; {missing:,} had no features (score 0); "
+                f"{int(scores.loc[prior, 'account_id'].nunique()):,} flagged before their window")
 
     # ---------------------------------------------------------------- save model + report
     import joblib
